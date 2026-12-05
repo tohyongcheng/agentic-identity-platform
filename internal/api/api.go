@@ -18,6 +18,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/gateway"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/vault"
 )
@@ -34,6 +35,10 @@ type Server struct {
 	TeamServer      string // team server URL for audit sync in local mode; "" = none
 	GatewayKey      string // shared secret for gateway callers; empty = session auth only
 	KeychainStatus  string
+	// Secrets is the pluggable secret-provider registry. Admin-only
+	// rotate / revoke-all endpoints use it; no endpoint ever returns
+	// a secret value.
+	Secrets *secrets.Registry
 }
 
 func NewID(prefix string) string {
@@ -91,6 +96,21 @@ func (s *Server) gatewayAuth(w http.ResponseWriter, r *http.Request) bool {
 	}
 	writeErr(w, http.StatusUnauthorized, "unauthenticated", "gateway key or login required")
 	return false
+}
+
+// gatewayAuthStrict is gatewayAuth, but when a gateway key is configured
+// a session alone is NOT enough: credential-minting endpoints must be
+// called by the trusted gateway only. With no key configured (dev),
+// session auth is accepted so the UI demo works.
+func (s *Server) gatewayAuthStrict(w http.ResponseWriter, r *http.Request) bool {
+	if s.GatewayKey != "" {
+		if r.Header.Get("X-AIP-Gateway-Key") == s.GatewayKey {
+			return true
+		}
+		writeErr(w, http.StatusUnauthorized, "unauthenticated", "gateway key required")
+		return false
+	}
+	return s.gatewayAuth(w, r)
 }
 
 func (s *Server) audit(u *store.User, tenantID, action, decision, detail string) {
@@ -176,7 +196,7 @@ func (s *Server) OIDCLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	state := NewID("st")
 	verifier := NewID("cv")
-	challenge := verifier // v0.1: plain PKCE challenge is derived by the provider in a full impl; S256 is enforced by the provider
+	challenge := auth.CodeChallengeS256(verifier)
 	http.SetCookie(w, &http.Cookie{Name: "aip_oauth_state", Value: state, Path: "/", HttpOnly: true})
 	http.SetCookie(w, &http.Cookie{Name: "aip_oauth_verifier", Value: verifier, Path: "/", HttpOnly: true})
 	http.Redirect(w, r, p.AuthURLFor(state, challenge), http.StatusFound)
@@ -233,7 +253,7 @@ func (s *Server) SCIMUsers(w http.ResponseWriter, r *http.Request) {
 // --- broker endpoints ---
 
 func (s *Server) Exchange(w http.ResponseWriter, r *http.Request) {
-	if !s.gatewayAuth(w, r) {
+	if !s.gatewayAuthStrict(w, r) {
 		return
 	}
 	var req broker.ExchangeRequest
@@ -251,7 +271,7 @@ func (s *Server) Exchange(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) Mint(w http.ResponseWriter, r *http.Request) {
-	if !s.gatewayAuth(w, r) {
+	if !s.gatewayAuthStrict(w, r) {
 		return
 	}
 	var body struct {
@@ -289,6 +309,13 @@ func (s *Server) Revoke(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", err.Error())
 		return
 	}
+	// Cross-tenant guard: a caller may only revoke objects in their own
+	// tenant. Unknown IDs keep the old behaviour (0 affected) so the
+	// endpoint does not leak whether an ID exists in another tenant.
+	if !s.revokeTargetInTenant(body.Kind, body.ID, u.TenantID) {
+		writeErr(w, 403, "forbidden", "revoke target is in another tenant")
+		return
+	}
 	n, err := s.Broker.Revoke(body.Kind, body.ID, body.Reason)
 	if err != nil {
 		writeErr(w, 400, "bad_request", err.Error())
@@ -298,10 +325,35 @@ func (s *Server) Revoke(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"revoked": n})
 }
 
+// revokeTargetInTenant reports whether a revoke target exists and is in
+// the caller's tenant (true), or does not exist at all (true — the
+// caller learns nothing), or exists in another tenant (false).
+func (s *Server) revokeTargetInTenant(kind, id, tenantID string) bool {
+	switch kind {
+	case "grant":
+		if g, ok := s.DB.Grants[id]; ok {
+			return g.TenantID == tenantID
+		}
+	case "session":
+		if sess, ok := s.DB.Sessions[id]; ok {
+			return sess.TenantID == tenantID
+		}
+	case "agent":
+		if a, ok := s.DB.Agents[id]; ok {
+			return a.TenantID == tenantID
+		}
+	case "user":
+		if usr, ok := s.DB.Users[id]; ok {
+			return usr.TenantID == tenantID
+		}
+	}
+	return true
+}
+
 // --- gateway proxy ---
 
 func (s *Server) GatewayCall(w http.ResponseWriter, r *http.Request) {
-	if !s.gatewayAuth(w, r) {
+	if !s.gatewayAuthStrict(w, r) {
 		return
 	}
 	var body struct {
@@ -341,7 +393,7 @@ func (s *Server) GatewayCall(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "exchange_denied", err.Error())
 		return
 	}
-	status, respBody, err := gateway.Call(http.DefaultClient, body.Method, body.URL, ex.AccessToken, body.Placeholder)
+	status, respBody, err := gateway.CallChecked(http.DefaultClient, body.Method, body.URL, body.Audience, ex.AccessToken, body.Placeholder)
 	if err != nil {
 		writeErr(w, 502, "upstream_failed", err.Error())
 		return
@@ -428,7 +480,7 @@ func (s *Server) listGeneric(w http.ResponseWriter, r *http.Request, kind string
 	case "connections":
 		var out []map[string]any
 		for _, c := range s.DB.Connections {
-			if c.TenantID == u.TenantID {
+			if c.TenantID == u.TenantID && (u.Role != store.RoleUser || c.UserID == u.ID) {
 				// NEVER expose the encrypted refresh token via the list API.
 				out = append(out, map[string]any{"id": c.ID, "tenant_id": c.TenantID, "user_id": c.UserID, "provider": c.Provider, "scopes": c.Scopes, "created_at": c.CreatedAt})
 			}
@@ -529,6 +581,76 @@ func (s *Server) createPolicy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, &p)
 }
 
+// --- secrets (admin only, broker-only reads) ---
+
+// RotateSecret rotates a named secret via the configured provider.
+// The response contains only the name and new version — never a value.
+func (s *Server) RotateSecret(w http.ResponseWriter, r *http.Request) {
+	u := s.requireRole(w, r, store.RoleTenantAdmin, store.RoleSecOps)
+	if u == nil {
+		return
+	}
+	var body struct {
+		Provider string `json:"provider"`
+		Name     string `json:"name"`
+	}
+	if err := s.decode(r, &body); err != nil || body.Name == "" {
+		writeErr(w, 400, "bad_request", "name required")
+		return
+	}
+	p, err := s.secretProvider(body.Provider)
+	if err != nil {
+		writeErr(w, 400, "bad_request", err.Error())
+		return
+	}
+	sec, err := p.Rotate(u.TenantID, body.Name)
+	if err != nil {
+		writeErr(w, 502, "rotate_failed", err.Error())
+		return
+	}
+	s.audit(u, u.TenantID, "secret_rotate", "allow", "provider="+p.Name()+" name="+body.Name)
+	writeJSON(w, 200, map[string]any{"name": sec.Name, "version": sec.Version, "provider": p.Name()})
+}
+
+// RevokeAllSecrets is break-glass: revoke every lease / secret for the
+// caller's tenant via the configured provider.
+func (s *Server) RevokeAllSecrets(w http.ResponseWriter, r *http.Request) {
+	u := s.requireRole(w, r, store.RoleTenantAdmin, store.RoleSecOps)
+	if u == nil {
+		return
+	}
+	var body struct {
+		Provider string `json:"provider"`
+	}
+	_ = s.decode(r, &body)
+	p, err := s.secretProvider(body.Provider)
+	if err != nil {
+		writeErr(w, 400, "bad_request", err.Error())
+		return
+	}
+	n, err := p.RevokeAll(u.TenantID)
+	if err != nil {
+		writeErr(w, 502, "revoke_all_failed", err.Error())
+		return
+	}
+	s.audit(u, u.TenantID, "secret_revoke_all", "allow", fmt.Sprintf("provider=%s revoked=%d", p.Name(), n))
+	writeJSON(w, 200, map[string]any{"revoked": n, "provider": p.Name()})
+}
+
+func (s *Server) secretProvider(name string) (secrets.SecretProvider, error) {
+	if s.Secrets == nil {
+		return nil, fmt.Errorf("no secret provider registry configured")
+	}
+	if name == "" {
+		return s.Secrets.Default()
+	}
+	p, ok := s.Secrets.Get(name)
+	if !ok {
+		return nil, fmt.Errorf("unknown secret provider %q", name)
+	}
+	return p, nil
+}
+
 // --- sandbox adapters ---
 
 func (s *Server) sandboxCreate(w http.ResponseWriter, r *http.Request) {
@@ -606,6 +728,8 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/mint", s.Mint)
 	mux.HandleFunc("/v1/revoke", s.Revoke)
 	mux.HandleFunc("/v1/gateway/call", s.GatewayCall)
+	mux.HandleFunc("/v1/secrets/rotate", s.RotateSecret)
+	mux.HandleFunc("/v1/secrets/revoke-all", s.RevokeAllSecrets)
 
 	mux.HandleFunc("/v1/tenants", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {

@@ -26,6 +26,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/localkeychain"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/vault"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/web"
@@ -122,6 +123,27 @@ func main() {
 		},
 	}
 
+	// Secret providers — free / open source only, no paid tier.
+	// Default is the built-in local vault; Infisical (MIT core),
+	// OpenBao (MPL) and cloud managers are registered when configured
+	// via env (see docs/secrets.md). AIP_SECRET_PROVIDER selects the
+	// default (default "local").
+	secretProviders := []secrets.SecretProvider{secrets.NewLocalVaultProvider(vlt)}
+	if u, tok, proj := os.Getenv("AIP_INFISICAL_URL"), os.Getenv("AIP_INFISICAL_TOKEN"), os.Getenv("AIP_INFISICAL_PROJECT_ID"); u != "" && tok != "" && proj != "" {
+		secretProviders = append(secretProviders, secrets.NewInfisicalProvider(u, tok, proj, env("AIP_INFISICAL_ENV", "prod")))
+		log.Printf("secret provider configured: infisical (MIT core, self-hosted)")
+	}
+	if addr, tok := os.Getenv("AIP_OPENBAO_ADDR"), os.Getenv("AIP_OPENBAO_TOKEN"); addr != "" && tok != "" {
+		ob := secrets.NewOpenBaoProvider(addr, tok)
+		ob.DynamicMount = os.Getenv("AIP_OPENBAO_DYNAMIC_MOUNT")
+		ob.Namespace = os.Getenv("AIP_OPENBAO_NAMESPACE")
+		secretProviders = append(secretProviders, ob)
+		log.Printf("secret provider configured: openbao (MPL)")
+	}
+	defSecretProvider := env("AIP_SECRET_PROVIDER", "local")
+	secretRegistry := secrets.NewRegistry(defSecretProvider, secretProviders...)
+	br.Secrets = secretRegistry
+
 	providers := map[string]*auth.Provider{}
 	if iss := os.Getenv("AIP_OIDC_ISSUER"); iss != "" {
 		p := &auth.Provider{
@@ -154,6 +176,7 @@ func main() {
 		TeamServer:      os.Getenv("AIP_TEAM_SERVER"),
 		GatewayKey:      os.Getenv("AIP_GATEWAY_KEY"),
 		KeychainStatus:  keychainStatus,
+		Secrets:         secretRegistry,
 	}
 
 	mux := http.NewServeMux()

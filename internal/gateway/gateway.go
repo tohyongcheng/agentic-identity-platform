@@ -4,10 +4,11 @@
 package gateway
 
 import (
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
-	"time"
 )
 
 // Redact replaces any occurrence of a real token with its placeholder.
@@ -41,4 +42,19 @@ func Call(client *http.Client, method, url, token, placeholder string) (int, []b
 	return resp.StatusCode, []byte(Redact(string(b), token, placeholder)), nil
 }
 
-var _ = time.Now
+// CallChecked is Call with destination binding: the token is injected
+// only when the request URL's host is the granted audience (or a
+// subdomain of it). Callers must use this — the raw Call helper does
+// not know the granted audience, so calling it directly with an
+// unchecked URL would inject a credential to any destination.
+func CallChecked(client *http.Client, method, urlStr, audience, token, placeholder string) (int, []byte, error) {
+	u, err := url.Parse(urlStr)
+	if err != nil || u.Host == "" {
+		return 0, nil, fmt.Errorf("gateway: invalid url %q", urlStr)
+	}
+	host := u.Hostname()
+	if host != audience && !strings.HasSuffix(host, "."+audience) {
+		return 0, nil, fmt.Errorf("gateway: destination %q is not the granted audience %q", host, audience)
+	}
+	return Call(client, method, urlStr, token, placeholder)
+}

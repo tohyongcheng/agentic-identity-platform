@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/vault"
 )
@@ -44,6 +45,28 @@ type Broker struct {
 	Providers map[string]Provider
 	Policies  func(tenantID string) []*store.Policy
 	Now       func() time.Time
+	// Secrets is the pluggable secret-provider registry (free/open
+	// source backends only). The broker is the only reader: agents
+	// never receive a SecretProvider and never call ReadSecret.
+	Secrets *secrets.Registry
+}
+
+// ReadSecret reads a named secret for a tenant via the default secret
+// provider. Broker-only. The value is returned to the caller (the
+// gateway) and must never be forwarded to an agent.
+func (b *Broker) ReadSecret(tenantID, name string) (string, error) {
+	if b.Secrets == nil {
+		return "", fmt.Errorf("%w: no secret provider registry configured", secrets.ErrNotConfigured)
+	}
+	p, err := b.Secrets.Default()
+	if err != nil {
+		return "", err
+	}
+	s, err := p.Get(tenantID, name)
+	if err != nil {
+		return "", err
+	}
+	return s.Value, nil
 }
 
 func (b *Broker) now() time.Time {
@@ -107,6 +130,12 @@ func (b *Broker) Exchange(req ExchangeRequest) (*ExchangeResult, error) {
 	if !ok || agent.Suspended {
 		return nil, ErrAgentSuspended
 	}
+	// A revoked session can no longer exchange, even if the grant lives.
+	sess := b.DB.Sessions[req.SessionID]
+	if sess != nil && sess.Revoked {
+		b.audit(grant, req, "exchange", "deny", "session_revoked")
+		return nil, errors.New("session_revoked")
+	}
 	// Audience must be in the grant's services (RFC 8707 binding).
 	audOK := false
 	for _, s := range grant.Services {
@@ -123,7 +152,6 @@ func (b *Broker) Exchange(req ExchangeRequest) (*ExchangeResult, error) {
 		return nil, ErrScope
 	}
 	// Policy decision per call (fail closed).
-	sess := b.DB.Sessions[req.SessionID]
 	callCount := 0
 	if sess != nil {
 		callCount = sess.CallCount
@@ -235,6 +263,7 @@ func (b *Broker) Revoke(kind, id, reason string) (int, error) {
 					g.Revoked = true
 					g.RevokedReason = reason
 					n++
+					b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", now.UnixNano()), Timestamp: now, TenantID: g.TenantID, Actor: "control-plane", GrantID: g.ID, Action: "revoke", Decision: "allow", Detail: "grant revoked by agent cascade: " + reason})
 				}
 			}
 		}
@@ -244,6 +273,7 @@ func (b *Broker) Revoke(kind, id, reason string) (int, error) {
 				g.Revoked = true
 				g.RevokedReason = reason
 				n++
+				b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", now.UnixNano()), Timestamp: now, TenantID: g.TenantID, Actor: "control-plane", GrantID: g.ID, Action: "revoke", Decision: "allow", Detail: "grant revoked by user cascade: " + reason})
 			}
 		}
 	default:

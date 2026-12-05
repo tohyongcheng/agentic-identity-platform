@@ -1,0 +1,117 @@
+# Enterprise readiness checklist
+
+What an enterprise adopter should verify before production, what
+is tested, and what is still stubbed. Nothing in this document is
+claimed as tested unless the test suite actually runs it here.
+
+## What is tested (run locally, `go test ./... -count=1 -race`)
+
+See the test files for the full list; headline coverage:
+
+- **Exchange / mint / revoke** — happy path, wrong audience,
+  expired grant, revoked grant / session / agent / user cascades,
+  delegation depth > 3, sub-agent narrowing (different permission
+  set denied), unique tokens per exchange, audit on allow and deny.
+- **Policy** — table-driven allow / deny / step-up, session call
+  budget, host allow-list including suffix-trick hosts, disabled
+  policies, tenant/agent scoping, fail-closed with no policy.
+- **Gateway** — token injected only for the granted audience
+  (`CallChecked`), suffix-trick denial, redaction of every
+  occurrence in the response body, upstream errors.
+- **Vault** — round-trip, cross-tenant decrypt failure, tampered /
+  truncated / non-base64 ciphertext failure, wrong master key,
+  non-deterministic ciphertext (random nonce), key validation.
+- **Auth** — RS256 ID-token verification against a real JWKS
+  (happy path, expired, wrong issuer, wrong audience, missing
+  audience, wrong kid, wrong key, `alg=none`), PKCE S256
+  (RFC 7636 test vector), session-cookie tamper / expiry /
+  cross-secret rejection, RBAC role matrix for all six roles.
+- **Secrets providers** — local (cross-tenant, rotate, lease,
+  break-glass, audit completeness), Infisical and OpenBao against
+  mock HTTP servers (auth, not-found, dynamic leases, namespaces),
+  cloud via workload identity (token file, metadata endpoint,
+  tenant-scoped names, honest rotate-not-implemented).
+- **API** — unauthenticated 401s, dev-login, gateway-key strict
+  mode, RBAC matrix per endpoint, cross-tenant revoke denied,
+  tenant isolation for grants / connections / audit, connections
+  never leaking refresh material, SCIM 501, unknown adapter,
+  Northflank not-configured, error shape `{error, message}`,
+  injection attempts reflected safely.
+- **E2E (local, no Docker, no external services)** — real server
+  in-process: login → team → grant → connection → exchange →
+  gateway call to a local test server (token injected upstream,
+  redacted in response) → audit → revoke → exchange/gateway
+  denied. Negative E2E: wrong audience, expired grant,
+  cross-tenant, revoked user, step-up, budget exceeded,
+  Northflank not-configured. Laptop E2E: the real `aipd`/server
+  binary in `--mode=local` on localhost. Secrets E2E: store →
+  broker read → lease → gateway use → rotate → revoke →
+  break-glass.
+
+## Bugs the tests found and fixed
+
+| Finding | Fix |
+|---|---|
+| `VerifyIDToken` called `rsa.VerifyPKCS1v15` with hash `8` (MD5SHA1) instead of `crypto.SHA256` — valid ID tokens failed verification | Use `crypto.SHA256` |
+| PKCE: the API sent the raw verifier as the `code_challenge` while advertising `S256` | `auth.CodeChallengeS256` (RFC 7636 test vector in tests) |
+| ID-token audience was parsed but never checked | Audience must contain the client ID |
+| Gateway injected a token for any URL passed to it | `gateway.CallChecked` binds destination to the granted audience; the API uses it |
+| `Exchange` never checked whether the session was revoked | Session-revoked exchanges are denied and audited |
+| Agent/user revoke cascades did not audit the grant revocations | Cascades now audit each grant |
+| Revoke had no tenant check — a caller could revoke another tenant's objects | Cross-tenant revoke returns 403 |
+| Users could list other users' connection metadata in their tenant | Users now see only their own connections |
+| Gateway-key mode still accepted a session alone for minting endpoints | With a gateway key configured, only the key is accepted (`gatewayAuthStrict`) |
+
+## What is still stubbed / not tested — do not deploy to production on these
+
+| Item | Status | What to verify before production |
+|---|---|---|
+| SCIM provisioning | 501 stub, honest | Implement SCIM 2.0 or provision users manually; test deprovisioning cascades to grants |
+| Postgres store | JSON file store (0600); Postgres in compose is for v0.2 | Swap the store behind its interface; test durability, backup/restore, migrations |
+| SPIRE / SPIFFE SVIDs | SPIFFE IDs are modelled as strings; no attestation | Deploy SPIRE, test attestation (image, node, namespace) and SVID rotation |
+| Real OAuth providers | Demo provider only (`demo_at_…`) | Connect a real provider in staging; test refresh, scope-down, revocation at the provider |
+| OPA / Cedar PDP | Built-in rule engine, AuthZEN-shaped decisions | Swap in OPA/Cedar behind the PDP interface; test policy-as-code in CI |
+| E2B / Daytona / Modal / Vercel / Cloudflare / Microsandbox adapters | Interface defined; adapters not written | Write + conformance-test each adapter (see spec §9) |
+| Live Northflank API calls | Adapter records the session + returns the egress proxy URL; API calls are v0.2 | Test against a real Northflank BYOC cluster; verify the proxy cannot be bypassed (direct IP, DNS, IPv6) |
+| Audit sync from local mode | Designed, not implemented | Test the sync queue (offline → online) and that local audit cannot be tampered with before sync |
+| Docker Compose | **Not tested — Docker is not installed in this VM** | Run `docker compose up --build` on a machine with Docker and re-run the E2E suite against it |
+| Rate limiting / abuse controls | Not implemented in v0.1 | Add per-agent / per-tenant rate limits and abuse detection before exposing the API beyond a trusted network |
+| Master-key / DEK rotation | Not implemented in the built-in vault | Rotate at the secret level (implemented) or point the vault at a KMS/HSM; test re-encryption |
+| TLS termination | Server serves plain HTTP in v0.1 | Run behind TLS (reverse proxy / ingress) in every non-local deployment |
+| Bearer replay within TTL | A minted token is a bearer token for its 300s TTL; replay is not detected by the broker | Mitigation in place: the token is held by the gateway only, never handed to the agent. For stronger guarantees, bind tokens with DPoP / WIMSE proof tokens (roadmap) |
+
+## Known v0.1 boundaries (documented, not hidden)
+
+- **Dev-mode session auth for minting endpoints:** with no
+  gateway key configured, a logged-in session can call
+  `/v1/exchange` / `/v1/mint` / `/v1/gateway/call`. In production,
+  set `AIP_GATEWAY_KEY` — then only the gateway key is accepted
+  (tested in `TestGatewayKeyStrictMode`) — and disable dev login
+  (`AIP_DEV_LOGIN=false`).
+- **Cross-tenant exchange in dev mode:** for the same reason, a
+  session-authenticated exchange is not tenant-checked in v0.1.
+  With a gateway key configured, only the trusted gateway calls
+  exchange, and the gateway is expected to enforce tenancy.
+- **The raw `gateway.Call` helper does not bind destination** —
+  it is only safe after a policy + destination check. Production
+  code must use `gateway.CallChecked` (the API does).
+- **The local sandbox adapter is not a security boundary** —
+  its profile says so; use it for development only, with narrow
+  grants.
+
+## Pre-production checklist for an adopter
+
+- [ ] `AIP_MASTER_KEY` (64 hex) and `AIP_SESSION_SECRET` from a
+      secret manager / KMS, never committed; dev login disabled.
+- [ ] `AIP_GATEWAY_KEY` set; only the gateway calls minting endpoints.
+- [ ] TLS in front of every non-local deployment.
+- [ ] OIDC provider configured and tested (not dev login); SCIM
+      or manual provisioning with a deprovisioning runbook.
+- [ ] Secret provider chosen (`local` / Infisical / OpenBao /
+      cloud) and tested with real credentials in staging.
+- [ ] `go test ./... -count=1 -race` green on your machine;
+      `docker compose up` verified where Docker is available.
+- [ ] Audit log shipped to your SIEM; break-glass revoke
+      rehearsed; incident runbook for a compromised agent.
+- [ ] Sandbox adapter conformance suite run for the runtimes you
+      actually use (local adapter alone is not production isolation).

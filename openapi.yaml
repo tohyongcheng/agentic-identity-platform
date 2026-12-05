@@ -121,6 +121,10 @@ paths:
     post: {summary: Create policy, responses: {"201": {description: created}}}
   /v1/audit:
     get: {summary: Audit log (newest first), responses: {"200": {description: ok}}}
+  /v1/secrets/rotate:
+    post: {summary: "Rotate a named secret (Tenant Admin / SecOps) — response has name + version only, never a value", responses: {"200": {description: ok}, "403": {description: forbidden}}}
+  /v1/secrets/revoke-all:
+    post: {summary: "Break-glass: revoke every lease/secret for the caller's tenant", responses: {"200": {description: "{revoked: <count>}"}}}
   /v1/adapters:
     get: {summary: Sandbox adapter capability profiles, responses: {"200": {description: ok}}}
   /v1/sandbox/create:

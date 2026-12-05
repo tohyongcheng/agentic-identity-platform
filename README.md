@@ -16,7 +16,21 @@ Based on the architecture spec in `docs/architecture.md` (v1.1, 33 pages): seven
 - **Sandbox adapters** — interface `Create/Destroy/Attest/InjectPlaceholder/RouteEgress/Observe` with two adapters: `local` (dev stub, honestly labelled *not* a security boundary) and `northflank` (Northflank egress proxy as `RouteEgress`; returns a clear error when not configured — **no live Northflank integration is claimed**).
 - **UI** — single UI, two views: **Platform controls** (tenants, policies, registry, audit, revocation centre) and **User controls** (my grants, my consents, connected accounts, per-agent permissions, my activity). Same API/UI locally and against a team server.
 - **Laptop mode** — single binary `aipd`, localhost-only, OS keychain where available, encrypted local vault; see `docs/laptop.md`.
-- **Tests** — `go test ./...` covers exchange allow/deny/revoke, policy, vault round-trip and gateway redaction.
+- **Secrets integration** — `SecretProvider` interface (`Get` /
+  `MintLease` / `Rotate` / `Revoke` / `RevokeAll`) with free /
+  open-source backends only: built-in local vault, Infisical MIT
+  core (self-hosted, free — Advanced paid dynamic secrets are NOT
+  used), OpenBao (MPL, free, Vault-compatible, true dynamic
+  secrets), and cloud secret managers via workload identity. The
+  broker is the only reader; agents get placeholders only. See
+  `docs/secrets.md`. No paid enterprise tier is needed to run the
+  platform.
+- **Tests** — `go test ./... -count=1 -race` covers exchange /
+  mint / revoke, policy, gateway, vault, auth (real JWKS), secrets
+  providers, API RBAC, and local E2E (real server in-process +
+  real `aipd`/server binary in laptop mode). See
+  `docs/enterprise-readiness.md` for what is tested, what was
+  fixed, and what is still stubbed.
 
 ## What is stubbed / not yet built
 
@@ -31,6 +45,17 @@ Based on the architecture spec in `docs/architecture.md` (v1.1, 33 pages): seven
 | Live Northflank API calls | Adapter records session + returns egress proxy URL; API calls are v0.2 |
 | Audit sync to team server (local mode) | Queued design in `docs/laptop.md`; not yet implemented |
 | Secure Enclave / TPM-backed keys | Keychain / Secret Service where available; v0.1 reports the actual backend honestly |
+| Rate limiting / abuse controls | Not implemented in v0.1 — see `docs/enterprise-readiness.md` |
+| Master-key / DEK rotation (built-in vault) | Not implemented — rotate at the secret level instead (implemented in `internal/secrets`) |
+| Docker Compose | **Not tested — Docker is not installed in this VM**; run it on a machine with Docker before relying on it |
+
+## Enterprise readiness
+
+`docs/enterprise-readiness.md` is the pre-production checklist:
+what is tested, the bugs the tests found and fixed, what is still
+stubbed, and the known v0.1 boundaries (dev-mode session auth for
+minting endpoints, bearer replay within TTL, local adapter not being
+a security boundary). Read it before deploying beyond a laptop.
 
 ## Quick start — laptop (no Docker, no Kubernetes)
 

@@ -5,6 +5,7 @@
 package auth
 
 import (
+	"crypto"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
@@ -55,6 +56,15 @@ func (p *Provider) Discover() error {
 	}
 	p.AuthURL, p.TokenURL, p.JWKSURL = doc.AuthorizationEndpoint, doc.TokenEndpoint, doc.JWKSURI
 	return nil
+}
+
+// CodeChallengeS256 derives the PKCE S256 code_challenge from a verifier
+// (RFC 7636 §4.2). The v0.1 API handler previously sent the raw verifier
+// as the challenge while advertising S256 — that would fail (or be
+// downgraded by) any conformant provider, and is fixed here.
+func CodeChallengeS256(verifier string) string {
+	h := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(h[:])
 }
 
 // AuthURLFor builds the authorization URL with PKCE (S256).
@@ -152,7 +162,7 @@ func (p *Provider) VerifyIDToken(idToken string) (email, name, sub string, err e
 		return "", "", "", err
 	}
 	h := sha256.Sum256([]byte(signingInput))
-	if err := rsa.VerifyPKCS1v15(pub, 8 /* crypto.SHA256 */, h[:], sig); err != nil {
+	if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, h[:], sig); err != nil {
 		return "", "", "", fmt.Errorf("id_token signature invalid: %w", err)
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
@@ -175,6 +185,31 @@ func (p *Provider) VerifyIDToken(idToken string) (email, name, sub string, err e
 	}
 	if claims.Iss != "" && claims.Iss != p.Issuer {
 		return "", "", "", errors.New("id_token issuer mismatch")
+	}
+	// Audience must be this client. A token minted for another client
+	// must never be accepted here (confused-deputy / token replay).
+	// claims.Aud may be a string or a list of strings.
+	if p.ClientID != "" {
+		var auds []string
+		switch a := claims.Aud.(type) {
+		case string:
+			auds = []string{a}
+		case []any:
+			for _, v := range a {
+				if s, ok := v.(string); ok {
+					auds = append(auds, s)
+				}
+			}
+		}
+		ok := false
+		for _, a := range auds {
+			if a == p.ClientID {
+				ok = true
+			}
+		}
+		if !ok {
+			return "", "", "", errors.New("id_token audience mismatch")
+		}
 	}
 	_ = pem.Decode // keep x509/pem imports referenced for future cert handling
 	_ = x509.Certificate{}
