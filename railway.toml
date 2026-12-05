@@ -1,0 +1,31 @@
+# Railway deployment config for the Agentic Identity Platform.
+# See docs/deployment-railway.md for the full setup steps.
+#
+# How it works:
+# - Railway builds the repo's Dockerfile (Go 1.24 build, distroless
+#   runtime) and runs /app/server. No startCommand is set here on
+#   purpose: the Dockerfile ENTRYPOINT is the server, and an explicit
+#   startCommand would override it.
+# - Railway sets $PORT at runtime; the server honours it when
+#   AIP_ADDR is unset (see resolveAddr in cmd/server/main.go).
+# - /healthz is the healthcheck: Railway only routes traffic to the
+#   deployment once it returns 200.
+# - restartPolicyType ALWAYS is not available on the Free plan, so
+#   this uses ON_FAILURE (max 10 retries on Free).
+#
+# Volumes are NOT declared here: Railway volumes must be attached in
+# the dashboard (service Settings -> Volumes -> Add Volume, mount
+# path /app/data). Do NOT add a Dockerfile VOLUME instruction —
+# Railway's builder rejects it. Without a volume (or Postgres),
+# the file store under /app/data is ephemeral and resets on redeploy.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+healthcheckPath = "/healthz"
+healthcheckTimeout = 100
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 10
+numReplicas = 1

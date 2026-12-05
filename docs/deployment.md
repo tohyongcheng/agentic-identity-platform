@@ -4,6 +4,13 @@
 
 See `docs/laptop.md`. Single binary, localhost only, no Kubernetes.
 
+## Railway (public demo)
+
+See `docs/deployment-railway.md` — the recommended way to put up
+a public demo so people can test it. Free plan ($1/month credit,
+no card), Dockerfile build via `railway.toml`, `$PORT` honoured
+by the server, Postgres optional.
+
 ## Docker Compose (laptop or single server)
 
 ```sh
