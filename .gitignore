@@ -13,3 +13,5 @@ state.json
 /aipd
 *.log
 .DS_Store
+# Verification evidence is a local audit trail, not committed output.
+/verification/evidence/

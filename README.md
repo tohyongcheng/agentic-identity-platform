@@ -121,6 +121,23 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 | Signed agent cards (A2A) | Implemented in v0.5b (Ed25519, `AIP_CARD_SIGNING_KEY` for a stable key, ephemeral otherwise); cross-platform trust + revocation list are follow-ups |
 | MCP / A2A gateway | Implemented in v0.5b (`POST /mcp`: initialize/ping/tools/list/tools/call; `POST /a2a`: message/send) — both route through the same PDP → broker → gateway path as REST, no bypass — see `docs/mcp-a2a.md` |
 
+## Verification — prove it works, don't just compile it
+
+```sh
+./scripts/verify.sh
+```
+
+One command: static gates (`gofmt`, `go vet`, `go test -race`),
+then it builds the real server, starts it from a clean data dir
+on localhost, and drives the flows over real HTTP — dev login,
+exchange, gateway inject/redact, mint, audit, SCIM, audit sync,
+OTEL, adapters, step-up, revoke — capturing evidence to
+`verification/evidence/<timestamp>/`. Exit code 0 only when
+every check passes. See `docs/verification.md` and the skill in
+`skills/verify/SKILL.md` (pstack-style: Launch / Doctor / Drive /
+Evidence / Cleanup, plus a `skills/verify/features/` map, one
+file per feature).
+
 ## Enterprise readiness
 
 `docs/enterprise-readiness.md` is the pre-production checklist:
@@ -189,6 +206,9 @@ internal/auth       OIDC (generic) + HMAC session cookies + RBAC
 internal/localkeychain  laptop key storage (Keychain / Secret Service / file)
 internal/api        REST handlers + RBAC
 internal/web        server-rendered UI (same API/UI local or server)
+skills/verify     pstack-style verification skill + feature map
+scripts/verify.sh verification harness (real server, real HTTP, evidence)
+verification/evidence/  harness evidence (git-ignored, per-run)
 deploy/helm         Helm chart skeleton
 docs/               architecture, laptop, IdP, deployment, adapters, roadmap
 ```

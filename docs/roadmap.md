@@ -161,6 +161,14 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   `store.Approval` records (in-memory + Postgres). See
   `docs/approvals.md`.
 
+## Verification harness — done
+
+- Verification harness (pstack-style): `skills/verify/SKILL.md`
+  + `skills/verify/features/` map + `scripts/verify.sh`, driving
+  the real server over real HTTP and capturing evidence to
+  `verification/evidence/<timestamp>/`. See
+  `docs/verification.md`.
+
 
 - Live Northflank / E2B / Daytona / Modal / Vercel / Cloudflare /
   Microsandbox API calls in the adapters (no credentials in this
