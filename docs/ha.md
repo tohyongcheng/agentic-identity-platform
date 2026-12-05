@@ -9,6 +9,7 @@ Everything durable lives in Postgres. That is the whole HA story:
 |---|---|---|
 | Tenants, teams, grants, policies, sessions, audit | Postgres | Shared, durable. Safe. |
 | Audit chain appends | Postgres, per-tenant advisory lock | Serialised per tenant (see below). |
+| Per-team DEKs (wrapped) | Postgres `dek_keys` (v1.4) | Shared, durable. Any replica decrypts a token sealed by another; wrong-master replica fails closed. Without Postgres (local mode) DEKs are in-memory only. |
 | Idempotency store (exchange/mint replay) | In-process memory, 24h TTL | **Per replica.** A retry that lands on another replica mints again. A shared store is a v1.1 item. |
 | Daily quota counters (broker) | In-process memory, reset UTC midnight | **Per replica.** Effective ceiling is replicas × cap. A shared counter is a v1.1 item. |
 | OTEL spans/metrics | OTEL exporter | Per replica, as usual. |
@@ -54,6 +55,15 @@ supports transactions.
   run here (no cluster in this VM). The first real HA deploy is the
   live test — run it with `replicaCount: 2`, kill one pod, and watch
   `/healthz` and the audit chain verify endpoint.
+  - What *is* live-tested across two replicas (v1.4, without
+    Kubernetes): two separate vault instances sharing one Postgres
+    DEK store — replica A seals, replica B decrypts and exchanges
+    (`TestSharedDEKLiveTwoReplicas`, `TestTwoReplicaExchangeSharedDEK`),
+    and a live two-binary smoke test (replica A seeds the demo
+    connection, replica B exchanges the demo grant; a wrong-master
+    replica is refused). The remaining untested part is the
+    Kubernetes deployment itself (pod scheduling, service routing,
+    rolling update under load), not the cross-replica data path.
 - `helm template` was not run in this VM (no `helm` binary); the
   templates were validated with Go's `text/template` parser and the
   values/Chart YAML parse in CI. Run `helm template` / `helm lint`

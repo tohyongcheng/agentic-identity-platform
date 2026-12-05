@@ -226,6 +226,24 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   landed earlier as v0.4d / v0.4c; Secure Enclave / TPM-backed
   local keys are still open.
 
+## v1.4 — done 2026-12-05
+
+- Shared/persisted DEK store: per-team DEKs (wrapped under the
+  master key) persisted in Postgres (`dek_keys`) when `DATABASE_URL`
+  is set, so any replica decrypts a refresh token sealed by another.
+  `vault.DEKStore` interface + `store.PostgresDEKStore`;
+  insert-if-absent creation (concurrent first-DEK race converges
+  on one DEK); master rotation re-wraps persisted DEKs; shredding
+  deletes them; wrong-master replica fails closed; store outage
+  fails closed. In-memory vault stays the local-mode default. See
+  `docs/secrets.md` and `docs/ha.md`.
+- Two-replica live tests (broker exchange + real Postgres 16) and a
+  live two-binary smoke test (replica A seeds, replica B exchanges
+  the demo grant). One real bug found by tests: a warm DEK cache
+  outlived a shred by another replica — the vault now reloads the
+  scope from the store on every decrypt.
+- Version 1.4.0 in code, OpenAPI, Helm, README, CHANGELOG.
+
 ## v1.1 (next)
 
 - Shared idempotency store + shared quota counter (Postgres/Redis)

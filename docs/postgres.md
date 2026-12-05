@@ -18,7 +18,8 @@ upsert); the file DB flushes on `Save()` (every 30s in the server).
 `CREATE TABLE IF NOT EXISTS`): `tenants`, `teams`, `users`,
 `agents`, `grants`, `connections`, `policies`, `audit` (with a
 `seq BIGSERIAL` for stable newest-first ordering), `sessions`,
-`leases`. Tenant indexes on every table. Lease **values are never
+`leases`, `dek_keys` (wrapped per-team DEKs, v1.4 — see
+`docs/secrets.md`). Tenant indexes on every table. Lease **values are never
 persisted** (only lease metadata), matching the in-memory store.
 
 ## How it is tested — and what is NOT live-tested

@@ -117,6 +117,61 @@ API (Tenant Admin / SecOps only, audited as `key_rotate` /
   Rotating a scope that has no DEK yet creates version 1.
 - `POST /v1/keys/shred` — `{"tenant_id","team_id","scope":"team"|"tenant"}`.
 
+## Shared DEK store (v1.4)
+
+v0.4e kept per-team DEKs in memory only, so two replicas — each
+with its own vault instance — could not decrypt each other's sealed
+refresh tokens: replica B had never seen replica A's DEK. v1.4
+persists every DEK version, still wrapped under the master key, in
+Postgres (`dek_keys` table: `tenant_id`, `team_id`, `version`,
+`wrapped BYTEA`, `retired`), whenever `DATABASE_URL` is set:
+
+- `vault.DEKStore` is the persistence contract (`LoadDEKs` /
+  `LoadAllDEKs` / `InsertDEK` / `UpdateDEK` / `DeleteDEKs` /
+  `DeleteTenantDEKs`); `store.PostgresDEKStore` implements it.
+  `cmd/server` attaches it to the vault for the Postgres store
+  (`vault: shared DEK store (postgres)` in the startup log).
+  Without Postgres (local/file mode) DEKs stay in memory only, as
+  in v0.4e — a restart invalidates stored ciphertexts.
+- Only wrapped DEKs are stored. The raw DEK and the master key
+  never reach Postgres. A replica with the wrong master key loads
+  the rows fine but its unwrap fails — the exchange fails closed
+  with `vault decrypt failed` (live-tested).
+- Concurrent creation is safe: `InsertDEK` is insert-if-absent
+  (`ON CONFLICT (id) DO NOTHING`); the losing replica reloads and
+  uses the winner's DEK, so two replicas racing to create the first
+  DEK for a scope end up with exactly one.
+- Rotation and master rotation persist: team-DEK rotation retires
+  the old versions in the store and inserts the new one; master
+  rotation reloads every persisted DEK (including ones other
+  replicas created), re-wraps them all, and persists the new
+  wrappings — a persist failure rolls the written rows back and
+  leaves the master unchanged. Shredding deletes the persisted
+  rows, so it crypto-shreds on every replica.
+- The store is the source of truth on decrypt: with a store
+  attached the vault reloads the scope from Postgres on every
+  decrypt, so a shred by another replica takes effect immediately
+  even on a replica with a warm cache. A store outage fails
+  encrypt/rotate/decrypt closed rather than minting under an
+  in-memory-only DEK other replicas could never decrypt.
+- Upgrading: `Migrate` creates `dek_keys` on startup; no migration
+  of DEK material is needed — in-memory DEKs from before the
+  upgrade were already lost on restart by design.
+
+Tests: `TestSharedDEKCrossReplicaDecrypt`,
+`TestSharedDEKRotationAcrossReplicas`,
+`TestSharedDEKMasterRotationAcrossReplicas`,
+`TestSharedDEKShredAcrossReplicas`,
+`TestSharedDEKConcurrentCreate`,
+`TestSharedDEKWrongMasterKeyFailsClosed`,
+`TestSharedDEKStoreFailureFailsClosed` (in-memory store double),
+`TestPostgresDEKStoreFake` / `TestPostgresDEKStoreLive`,
+`TestSharedDEKLiveTwoReplicas` (real Postgres 16), and
+`TestTwoReplicaExchangeSharedDEK` (broker layer: replica A seals,
+replica B exchanges). Live two-binary smoke test: replica A seeds
+the demo connection, replica B exchanges the demo grant; a
+wrong-master replica is refused.
+
 ## Break-glass
 
 `POST /v1/secrets/revoke-all` (Tenant Admin / SecOps only) revokes

@@ -5,6 +5,33 @@ Keep-a-Changelog style. Dates are in Asia/Singapore.
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-12-05
+
+### Added
+- Shared/persisted DEK store: per-team DEKs (wrapped under the
+  master key) are persisted in Postgres (`dek_keys` table) when
+  `DATABASE_URL` is set, so any replica can decrypt a refresh token
+  sealed by another replica. New `vault.DEKStore` interface
+  (`LoadDEKs` / `LoadAllDEKs` / `InsertDEK` insert-if-absent /
+  `UpdateDEK` / `DeleteDEKs` / `DeleteTenantDEKs`) implemented by
+  `store.PostgresDEKStore`; the in-memory vault stays the local-mode
+  default. Master rotation re-wraps persisted DEKs; shredding
+  deletes them. See `docs/secrets.md` and `docs/ha.md`.
+- Two-replica live tests: replica A seals, replica B exchanges
+  (`TestTwoReplicaExchangeSharedDEK` at the broker layer,
+  `TestSharedDEKLiveTwoReplicas` against real Postgres 16), plus
+  wrong-master-key fails closed and concurrent DEK creation
+  converging on one DEK. Live two-binary smoke test: replica A
+  seeds, replica B exchanges the demo grant; a wrong-master replica
+  gets `vault decrypt failed`.
+
+### Fixed
+- A replica with a warm DEK cache kept decrypting after another
+  replica shredded the team. With a shared store the vault now
+  reloads the scope from the store on every decrypt, so the store
+  is the source of truth and a shred takes effect on all replicas
+  immediately (found by `TestSharedDEKShredAcrossReplicas`).
+
 ## [1.0.0] — 2026-12-05
 
 ### Added

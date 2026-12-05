@@ -41,7 +41,7 @@ func (f *FakeQuerier) log(dst *[]string, query string, args []any) {
 
 func (f *FakeQuerier) tableFor(query string) string {
 	q := strings.ToLower(query)
-	for _, t := range []string{"tenants", "teams", "users", "agents", "grants", "connections", "policies", "audit", "audit_anchors", "sessions", "leases", "approvals", "token_exceptions"} {
+	for _, t := range []string{"tenants", "teams", "users", "agents", "grants", "connections", "policies", "audit", "audit_anchors", "sessions", "leases", "approvals", "token_exceptions", "dek_keys"} {
 		if strings.Contains(q, "into "+t+" ") || strings.Contains(q, "from "+t+" ") || strings.Contains(q, "from "+t+"\n") {
 			return t
 		}
@@ -111,6 +111,15 @@ func (f *FakeQuerier) Exec(ctx context.Context, query string, args ...any) error
 	if id == "" {
 		return fmt.Errorf("fake querier: insert without id")
 	}
+	// ON CONFLICT DO NOTHING (v1.4 DEK inserts): an existing row
+	// wins, the insert is a no-op — this is what makes concurrent
+	// DEK creation by two replicas safe in tests too.
+	if strings.Contains(strings.ToLower(query), "on conflict") &&
+		strings.Contains(strings.ToLower(query), "do nothing") {
+		if _, exists := f.Tables[table][id]; exists {
+			return nil
+		}
+	}
 	f.Tables[table][id] = row
 	return nil
 }
@@ -121,6 +130,11 @@ func (f *FakeQuerier) rowMatchesDelete(row map[string]any, query string, args []
 	q := strings.ToLower(query)
 	if strings.Contains(q, "tenant_id=$1") && len(args) > 0 {
 		if fmt.Sprint(row["tenant_id"]) != fmt.Sprint(args[0]) {
+			return false
+		}
+	}
+	if strings.Contains(q, "team_id=$2") && len(args) > 1 {
+		if fmt.Sprint(row["team_id"]) != fmt.Sprint(args[1]) {
 			return false
 		}
 	}
@@ -211,6 +225,13 @@ func (f *FakeQuerier) rowMatches(row map[string]any, q string, args []any) bool 
 			return false
 		}
 		idx = 1
+	}
+	// Second filter (v1.4 dek_keys): team_id=$2.
+	if strings.Contains(q, "team_id=$") && idx < len(args) {
+		if fmt.Sprint(row["team_id"]) != fmt.Sprint(args[idx]) {
+			return false
+		}
+		idx++
 	}
 	// Remaining single filter (id / email / subject / agent_id).
 	rest := args[idx:]
