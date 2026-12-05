@@ -62,16 +62,29 @@ it. A card is only trusted when the platform signed it:
 
 ## What is still stubbed
 
-- The registry is **in-memory** in v0.5b: tools and cards do not
-  survive a restart. Postgres persistence (via the `store.Store`
-  seam) is a follow-up; nothing here pretends otherwise.
+- **Postgres persistence (v1.1, server mode only).** With
+  `DATABASE_URL` set, tools and cards are stored in
+  `registry_tools` / `registry_cards` and survive a restart; the
+  registry loads them on startup. Cards verify after a restart
+  only when `AIP_CARD_SIGNING_KEY` is set — without it the server
+  generates an ephemeral key at startup and previously issued
+  cards are refused as foreign-issued (pre-existing behaviour,
+  see above). In local mode (no Postgres) the registry is still
+  in-memory.
+- **Card revocation (v1.1).** `POST /v1/agents/{id}/card/revoke`
+  (Tenant Admin / SecOps / Agent Owner for their own agent)
+  revokes a card: `VerifyCard` refuses it, and the GET and
+  well-known endpoints answer 410. The revocation is durable in
+  Postgres (in-memory in local mode) and survives a restart and a
+  reload. Re-issuing the card clears the revocation.
 - Cards are verified by the issuing platform only. Cross-platform
   card trust (a registry of trusted issuer public keys, DID-based
   cards) is not implemented.
-- No card revocation list yet: a card is invalid only when it
-  expires or when the agent is suspended/revoked — the card
-  endpoint does not yet check agent suspension. Re-issuing with a
-  short validity is the current mitigation.
+- The card endpoint does not yet check agent suspension on issue.
+  A suspended agent's card is refused once the agent is revoked
+  (the registry load filters revoked cards), but issuing a fresh
+  card for a suspended agent is not yet blocked — check suspension
+  before issuing.
 - MCP `tools/call` requires the caller to present the description
   it acted on. MCP clients that do not send a description get
   `description_required` for registered tools; that is intentional.

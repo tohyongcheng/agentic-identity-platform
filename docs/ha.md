@@ -1,27 +1,32 @@
-# HA / multi-replica (v1.0)
+# HA / multi-replica (v1.1)
 
 ## What "HA" means here
 
-The platform is stateless except for three in-process structures.
-Everything durable lives in Postgres. That is the whole HA story:
+The platform is stateless except for OTEL spans/metrics (per
+replica, as usual). Everything durable lives in Postgres. That is
+the whole HA story:
 
 | State | Where it lives | Multi-replica behaviour |
 |---|---|---|
 | Tenants, teams, grants, policies, sessions, audit | Postgres | Shared, durable. Safe. |
-| Audit chain appends | Postgres, per-tenant advisory lock | Serialised per tenant (see below). |
-| Idempotency store (exchange/mint replay) | In-process memory, 24h TTL | **Per replica.** A retry that lands on another replica mints again. A shared store is a v1.1 item. |
-| Daily quota counters (broker) | In-process memory, reset UTC midnight | **Per replica.** Effective ceiling is replicas × cap. A shared counter is a v1.1 item. |
-| OTEL spans/metrics | OTEL exporter | Per replica, as usual. |
+| Audit chain appends | Postgres, per-tenant advisory lock, chain head read inside the tx | Serialised per tenant (see below). |
+| Idempotency store (exchange/mint replay) | Postgres (`idempotency_keys`), 24h TTL; in-memory only in local mode | **Shared.** A retry that lands on another replica replays byte-identically instead of minting again. |
+| Daily quota counters (broker) | Postgres (`daily_quotas`), reset UTC midnight; in-memory only in local mode | **Shared.** Ceilings are exact, not replicas × cap. |
+| Tool registry + Agent Cards | Postgres (`registry_tools`, `registry_cards`); in-memory only in local mode | **Shared.** Tools and cards survive a restart; card revocations are durable. |
+| SSF replay store + signal outbox | Postgres (`signal_replay`, `signal_outbox`); in-memory only in local mode | **Shared.** A `jti` seen by one replica is deduped by all; a down receiver is retried from the outbox by any replica. |
 
 ## Audit chain: advisory lock
 
-`PostgresStore.AuditAppendErr` opens a transaction and takes
-`pg_advisory_xact_lock(hashtext(tenant_id))` before inserting the
-audit row, then commits. The lock is transaction-scoped, so it is
-released at COMMIT and never blocks other tenants. Two replicas can
-never interleave one tenant's hash chain; a lock failure aborts
-before the INSERT, so a failed append never leaves a half-written
-chain link.
+`PostgresStore.AuditAppendErr` opens a transaction, takes
+`pg_advisory_xact_lock(hashtext(tenant_id))`, and **reads the
+chain head and the retention anchor inside that transaction**
+(v1.1 — the head read used to go through the pool, so the lock
+serialised appends but the read was not part of the tx) before
+inserting the audit row, then commits. The lock is
+transaction-scoped, so it is released at COMMIT and never blocks
+other tenants. Two replicas can never interleave one tenant's hash
+chain; a lock failure aborts before the INSERT, so a failed append
+never leaves a half-written chain link.
 
 Verified: `TestAuditAdvisoryLock` (fake querier, statement order),
 `TestAuditAdvisoryLockLive` (real Postgres 16: two separate stores,
@@ -58,10 +63,11 @@ supports transactions.
   templates were validated with Go's `text/template` parser and the
   values/Chart YAML parse in CI. Run `helm template` / `helm lint`
   before first install.
-- The in-memory idempotency store and quota counters are the known
-  per-replica gaps (table above). If you run >1 replica before v1.1,
-  accept the documented ceilings, or run a single replica and accept
-  the availability trade-off.
+- The in-memory backends remain the local-mode behaviour: with no
+  `DATABASE_URL` the idempotency store, quota counters, registry
+  and SSF replay/outbox are per-process, as before. That is the
+  single-binary laptop mode, not a server deployment — run server
+  mode against Postgres for shared state.
 
 ## Replica-loss test (in-process)
 

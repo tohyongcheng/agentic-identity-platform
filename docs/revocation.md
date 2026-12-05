@@ -86,17 +86,32 @@ Every delivery records `received_at - issued_at`:
 - **No retry in v0.4d.** A receiver that is down misses the
   event until the next revoke for that subject. Receivers should
   also poll `/v1/signals` or re-sync state on reconnect; a
-  retry queue with backoff is a v0.5 item.
+  retry queue with backoff is in place since v1.1 (below).
 - **Replay**: SETs carry a `jti` (the event ID). Receivers apply
   events idempotently (`RevokeFromSignal` on an already-revoked
-  subject is a no-op), so a replayed SET is harmless — but there
-  is no persistent `jti` replay store yet; a `jti` seen twice in
-  the same process is applied twice with the same (no-op) result.
+  subject is a no-op), and since v1.1 the hub also dedupes by
+  `jti` in a persistent replay store — a `jti` seen twice is
+  applied once, even across restarts and replicas.
+
+## Retry queue + persistent replay (v1.1)
+
+- **Outbox.** When an HTTP transmitter fails, the event is
+  enqueued in the signal outbox (`signal_outbox` in Postgres in
+  server mode, in-memory in local mode) and retried by
+  `Hub.RetryLoop` every 10s with backoff 1s doubling to 60s.
+  After `MaxOutboxAttempts` (10) the entry is dead-lettered and
+  counted in `Hub.DeadLettered()`; a dead letter is audited, and
+  the revoke itself already succeeded — the signal is a
+  notification, never a gate on the revoke.
+- **Persistent `jti` replay store** (`signal_replay`, 24h TTL).
+  `Hub.Apply` checks it before applying and marks the `jti`
+  seen after a successful apply, so a replayed SET is a no-op
+  across processes and restarts.
+- **Latency.** Every delivery still records `received − issued`
+  against the 10s target (`GET /v1/signals/latency`).
 
 ## What is still stubbed
 
-- No retry/backoff queue for failed HTTP deliveries.
-- No persistent `jti` replay store (in-memory idempotency only).
 - No IdP-specific consumer: `AIP_SSF_RECEIVERS` is a generic
   webhook list; there is no Entra/Okta CAEP receiver profile
   yet, and no IdP risk-event ingestion (IdP → this server is

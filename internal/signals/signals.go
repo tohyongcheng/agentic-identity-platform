@@ -107,6 +107,141 @@ type Consumer interface {
 	Consume(ctx context.Context, ev Event) error
 }
 
+// ReplayStore remembers SET jtis already applied, so a redelivered
+// signal is never applied twice — even across replicas or
+// restarts (v1.1, Postgres backend in internal/store). The
+// in-memory implementation is the default.
+type ReplayStore interface {
+	Seen(jti string) (bool, error)
+	MarkSeen(jti string, ttl time.Duration) error
+}
+
+// OutboxStore is the durable retry queue for failed transmissions
+// (v1.1). A transmitter failure enqueues the event; any replica
+// can retry it later. Fail advances the backoff; when it returns
+// dead=true the event has exceeded MaxOutboxAttempts and the
+// caller must dead-letter it (drop + count, never retry forever).
+type OutboxStore interface {
+	Enqueue(ev Event) error
+	Pending(limit int) ([]Event, error)
+	Delete(id string) error
+	Fail(id string) (dead bool, err error)
+}
+
+// MaxOutboxAttempts is the retry budget for a queued signal:
+// backoff 1s, 2s, 4s, … capped at 60s, then dead-lettered.
+const MaxOutboxAttempts = 10
+
+// ReplayTTL is how long a seen jti is remembered: a SET's iat is
+// at most 5 minutes in the future and consumers apply on receipt,
+// so 24h covers every realistic redelivery window.
+const ReplayTTL = 24 * time.Hour
+
+// memoryReplay is the in-process ReplayStore.
+type memoryReplay struct {
+	mu   sync.Mutex
+	seen map[string]time.Time // jti -> expires at
+}
+
+func newMemoryReplay() *memoryReplay { return &memoryReplay{seen: map[string]time.Time{}} }
+
+func (m *memoryReplay) Seen(jti string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	exp, ok := m.seen[jti]
+	if !ok {
+		return false, nil
+	}
+	if time.Now().After(exp) {
+		delete(m.seen, jti)
+		return false, nil
+	}
+	return true, nil
+}
+
+func (m *memoryReplay) MarkSeen(jti string, ttl time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seen[jti] = time.Now().Add(ttl)
+	return nil
+}
+
+// memoryOutboxEntry is one queued signal with its retry state.
+type memoryOutboxEntry struct {
+	ev          Event
+	attempts    int
+	nextAttempt time.Time
+}
+
+// memoryOutbox is the in-process OutboxStore.
+type memoryOutbox struct {
+	mu      sync.Mutex
+	entries map[string]*memoryOutboxEntry
+	order   []string
+}
+
+func newMemoryOutbox() *memoryOutbox { return &memoryOutbox{entries: map[string]*memoryOutboxEntry{}} }
+
+func outboxBackoff(attempts int) time.Duration {
+	d := time.Second << uint(attempts)
+	if d > time.Minute {
+		return time.Minute
+	}
+	return d
+}
+
+func (m *memoryOutbox) Enqueue(ev Event) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.entries[ev.ID]; ok {
+		return nil // first writer wins
+	}
+	m.entries[ev.ID] = &memoryOutboxEntry{ev: ev, nextAttempt: ev.IssuedAt}
+	m.order = append(m.order, ev.ID)
+	return nil
+}
+
+func (m *memoryOutbox) Pending(limit int) ([]Event, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	var out []Event
+	for _, id := range m.order {
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+		e, ok := m.entries[id]
+		if !ok || e.nextAttempt.After(now) {
+			continue
+		}
+		out = append(out, e.ev)
+	}
+	return out, nil
+}
+
+func (m *memoryOutbox) Delete(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.entries, id)
+	return nil
+}
+
+func (m *memoryOutbox) Fail(id string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.entries[id]
+	if !ok {
+		return false, nil
+	}
+	e.attempts++
+	if e.attempts >= MaxOutboxAttempts {
+		delete(m.entries, id)
+		return true, nil
+	}
+	e.nextAttempt = time.Now().Add(outboxBackoff(e.attempts))
+	return false, nil
+}
+
 // FuncConsumer adapts a function to Consumer.
 type FuncConsumer struct {
 	ConsumerName string
@@ -177,8 +312,43 @@ type Hub struct {
 	latency      latencyRecorder
 	recentMu     sync.Mutex
 	recent       []Event
+	// Replay, when set, is the persistent jti store (v1.1): Apply
+	// refuses to apply a jti twice. Nil means an in-memory store
+	// built lazily.
+	Replay ReplayStore
+	// Outbox, when set, is the durable retry queue (v1.1): a
+	// failed transmission is enqueued and retried by FlushOutbox.
+	// Nil means an in-memory queue built lazily.
+	Outbox OutboxStore
+	// deadLettered counts signals dropped after MaxOutboxAttempts.
+	deadMu       sync.Mutex
+	deadLettered int
 	// Now is injectable for tests.
 	Now func() time.Time
+}
+
+func (h *Hub) replay() ReplayStore {
+	if h.Replay != nil {
+		return h.Replay
+	}
+	h.Replay = newMemoryReplay()
+	return h.Replay
+}
+
+func (h *Hub) outbox() OutboxStore {
+	if h.Outbox != nil {
+		return h.Outbox
+	}
+	h.Outbox = newMemoryOutbox()
+	return h.Outbox
+}
+
+// DeadLettered returns how many signals were dropped after
+// exhausting the retry budget.
+func (h *Hub) DeadLettered() int {
+	h.deadMu.Lock()
+	defer h.deadMu.Unlock()
+	return h.deadLettered
 }
 
 func (h *Hub) now() time.Time {
@@ -234,6 +404,12 @@ func (h *Hub) Transmit(ctx context.Context, ev Event) error {
 		h.latency.record(d)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("transmitter %s: %w", t.Name(), err))
+			// v1.1: a failed transmission is queued for retry —
+			// a down receiver misses nothing, it just gets the
+			// signal late. Enqueue failure is recorded, not fatal.
+			if qerr := h.outbox().Enqueue(ev); qerr != nil {
+				errs = append(errs, fmt.Errorf("outbox enqueue: %w", qerr))
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -242,7 +418,12 @@ func (h *Hub) Transmit(ctx context.Context, ev Event) error {
 // Apply applies an inbound event (e.g. from POST /v1/signals/receive)
 // to local consumers only — never to HTTP transmitters. It records
 // the propagation latency (received - issued) in the stats.
+// A jti already applied is a no-op (persistent replay, v1.1):
+// redelivery after a restart or a retry never re-applies.
 func (h *Hub) Apply(ctx context.Context, ev Event) error {
+	if seen, err := h.replay().Seen(ev.ID); err == nil && seen {
+		return nil
+	}
 	ev.ReceivedAt = h.now()
 	h.latency.record(ev.Latency())
 	h.recordRecent(ev)
@@ -252,7 +433,66 @@ func (h *Hub) Apply(ctx context.Context, ev Event) error {
 			errs = append(errs, fmt.Errorf("consumer %s: %w", c.Name(), err))
 		}
 	}
+	if len(errs) == 0 {
+		_ = h.replay().MarkSeen(ev.ID, ReplayTTL)
+	}
 	return errors.Join(errs...)
+}
+
+// FlushOutbox retries every due queued signal against the HTTP
+// transmitters. A success deletes the entry; a failure advances
+// the backoff; after MaxOutboxAttempts the entry is dead-lettered
+// (dropped and counted). It never re-applies locally — the local
+// consumers already got the event on Transmit.
+func (h *Hub) FlushOutbox(ctx context.Context) error {
+	pending, err := h.outbox().Pending(100)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, ev := range pending {
+		delivered := false
+		for _, t := range h.transmitters {
+			if _, err := t.Transmit(ctx, ev); err == nil {
+				delivered = true
+				break
+			}
+		}
+		if delivered {
+			_ = h.outbox().Delete(ev.ID)
+			continue
+		}
+		dead, err := h.outbox().Fail(ev.ID)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if dead {
+			h.deadMu.Lock()
+			h.deadLettered++
+			h.deadMu.Unlock()
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// RetryLoop flushes the outbox every interval until ctx is done.
+// Start it once at server startup (v1.1); it is a no-op when
+// there are no transmitters.
+func (h *Hub) RetryLoop(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			_ = h.FlushOutbox(ctx)
+		}
+	}
 }
 
 // RecordRemoteLatency records a latency measured by a receiver

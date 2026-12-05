@@ -65,8 +65,13 @@ denial is audited with the caller's supplied chain and the reason.
   session tokens. A hop proves "this agent holds a live grant for
   this user", not "this hop is running in a live session". Per-hop
   session binding is a v1.0 item.
-- There is no per-hop attestation: attestation (v0.2/v0.4d) covers
-  the leaf workload only.
+- **Per-hop attestation (v1.1).** `VerifyAttested` checks each
+  hop's registered SPIFFE ID through the attestor and refuses a
+  hop that cannot be attested or whose SVID is expired; the broker
+  calls it whenever an attestor is configured. Same-host only
+  with the SPIRE Workload API — a hop on another host cannot be
+  attested this way and is refused; cross-host hop attestation
+  needs a SPIRE server-side query (follow-up).
 - The named `permission_set` is still checked by equality against
   the root grant. A registry of named permission sets with
   subset relations (so a child can request a strictly narrower

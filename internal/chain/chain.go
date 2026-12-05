@@ -7,10 +7,12 @@
 package chain
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/tohyongcheng/agentic-identity-platform/internal/attest"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 )
 
@@ -97,6 +99,32 @@ func intersect(a, b []string) []string {
 // must be rootGrant.AgentID, and every hop must be for the same
 // user and tenant as rootGrant.
 func Verify(db store.Store, tenant *store.Tenant, rootGrant *store.Grant, actChain []string, now time.Time) (*VerifiedChain, error) {
+	return verify(db, tenant, rootGrant, actChain, now, nil)
+}
+
+// VerifyAttested is Verify plus per-hop attestation (v1.1, spec
+// §5): every hop's registered SPIFFE ID is attested through the
+// configured attestor, and the attestation must match the agent
+// and not be expired. The leaf-only attestation the broker did
+// before v1.1 proved the calling workload; this proves every hop
+// in the delegation chain is a real, attested workload.
+//
+// Honest scope: attestation is only as strong as the attestor.
+// With the SPIRE Workload API, the attestor can only fetch SVIDs
+// for workloads on the same host/agent — a hop on another host
+// cannot be attested this way and is refused. Cross-host hop
+// attestation needs a SPIRE server-side query (verifying the
+// hop's SVID against the trust bundle), which is a follow-up.
+// With LocalAttestor (dev) the check proves the interface, not
+// the workload — see docs/attestation.md.
+func VerifyAttested(ctx context.Context, db store.Store, tenant *store.Tenant, rootGrant *store.Grant, actChain []string, now time.Time, attestor attest.Attestor) (*VerifiedChain, error) {
+	if attestor == nil {
+		return Verify(db, tenant, rootGrant, actChain, now)
+	}
+	return verify(db, tenant, rootGrant, actChain, now, attestor)
+}
+
+func verify(db store.Store, tenant *store.Tenant, rootGrant *store.Grant, actChain []string, now time.Time, attestor attest.Attestor) (*VerifiedChain, error) {
 	maxDepth := MaxDepthFor(tenant)
 	chain := actChain
 	if len(chain) == 0 {
@@ -125,6 +153,21 @@ func Verify(db store.Store, tenant *store.Tenant, rootGrant *store.Grant, actCha
 		}
 		if agent.Suspended {
 			return nil, fmt.Errorf("%w: hop %d agent %q is suspended", ErrChainInvalid, i, agentID)
+		}
+		if attestor != nil {
+			// Per-hop attestation (v1.1): the hop's registered
+			// SPIFFE ID must attest, and the attestation must be
+			// for that ID with a live SVID.
+			at, err := attestor.Attest(context.Background(), attest.AttestRequest{SPIFFEID: agent.SPIFFEID})
+			if err != nil {
+				return nil, fmt.Errorf("%w: hop %d agent %q attestation failed: %v", ErrChainInvalid, i, agentID, err)
+			}
+			if at.SPIFFEID != agent.SPIFFEID {
+				return nil, fmt.Errorf("%w: hop %d agent %q attested as %q", ErrChainInvalid, i, agentID, at.SPIFFEID)
+			}
+			if at.SVID.Expired(now) {
+				return nil, fmt.Errorf("%w: hop %d agent %q SVID expired", ErrChainInvalid, i, agentID)
+			}
 		}
 		perms, ok := livePermissions(db, rootGrant.TenantID, rootGrant.UserID, agentID, now)
 		if !ok {

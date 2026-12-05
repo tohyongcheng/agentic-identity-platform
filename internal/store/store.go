@@ -306,6 +306,13 @@ type DB struct {
 	// auditExporter, when set, receives every chained event for
 	// SIEM export. Set via SetAuditExporter; never persisted.
 	auditExporter AuditExporter `json:"-"`
+	// Daily quota counters (v1.1 seam): in-process in local mode
+	// (single process — already shared); the Postgres store
+	// implements the same QuotaBackend over daily_quotas.
+	quotaMu     sync.Mutex `json:"-"`
+	quotaDay    string     `json:"-"`
+	quotaTeam   map[string]int
+	quotaTenant map[string]int
 }
 
 type Lease struct {
@@ -325,6 +332,52 @@ func New(path string) *DB {
 		Policies: map[string]*Policy{}, Sessions: map[string]*Session{}, Approvals: map[string]*Approval{}, TokenExceptions: map[string]*TokenException{}, Leases: map[string]*Lease{},
 		auditAnchors: map[string]string{}}
 }
+
+// Counts implements the shared daily-quota seam (v1.1) in-process:
+// local/laptop mode is a single process, so these counters are
+// already shared there. Counts reset at UTC midnight; a restart
+// resets the day's counts (fail-open on quota only).
+func (db *DB) Counts(day, tenantID, teamID string) (int, int, error) {
+	db.quotaMu.Lock()
+	defer db.quotaMu.Unlock()
+	db.quotaResetLocked(day)
+	tenantCalls := db.quotaTenant[tenantID]
+	teamCalls := 0
+	if teamID != "" {
+		teamCalls = db.quotaTeam[tenantID+"/"+teamID]
+	}
+	return teamCalls, tenantCalls, nil
+}
+
+// Increment implements the shared daily-quota seam (v1.1)
+// in-process: one successful exchange for the team and tenant.
+func (db *DB) Increment(day, tenantID, teamID string) error {
+	db.quotaMu.Lock()
+	defer db.quotaMu.Unlock()
+	db.quotaResetLocked(day)
+	if db.quotaTeam == nil {
+		db.quotaTeam = map[string]int{}
+	}
+	if db.quotaTenant == nil {
+		db.quotaTenant = map[string]int{}
+	}
+	if teamID != "" {
+		db.quotaTeam[tenantID+"/"+teamID]++
+	}
+	db.quotaTenant[tenantID]++
+	return nil
+}
+
+func (db *DB) quotaResetLocked(day string) {
+	if db.quotaDay == day {
+		return
+	}
+	db.quotaDay = day
+	db.quotaTeam = map[string]int{}
+	db.quotaTenant = map[string]int{}
+}
+
+var _ QuotaBackend = (*DB)(nil)
 
 func (db *DB) Save() error {
 	if db.path == "" {

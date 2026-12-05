@@ -16,13 +16,16 @@ jobs:
       - run: go build -o /tmp/server ./cmd/server && go build -o /tmp/aipd ./cmd/aipd && go build -o /tmp/aip ./cmd/aip
       # OpenAPI (v1.0): the spec is hand-maintained, so CI must catch
       # it drifting into invalid YAML. PyYAML ships on ubuntu runners.
-      - run: python3 -c "import yaml; d = yaml.safe_load(open('openapi.yaml')); assert 'paths' in d and len(d['paths']) >= 40, 'openapi.yaml: too few paths'; print(f\"openapi.yaml valid: {len(d['paths'])} paths, version {d['info']['version']}\")"
+      - run: python3 -c "import yaml; d = yaml.safe_load(open('openapi.yaml')); assert 'paths' in d and len(d['paths']) >= 40, 'openapi.yaml - too few paths'; print('openapi.yaml valid - %d paths' % len(d['paths']))"
       # Helm values are plain YAML; templates are Go templates, so
       # only values/Chart are YAML-checked here. `helm template` is
       # not run (no helm on the runner image) — see docs/ha.md.
       - run: python3 -c "import yaml; yaml.safe_load(open('deploy/helm/agentic-identity-platform/values.yaml')); yaml.safe_load(open('deploy/helm/agentic-identity-platform/Chart.yaml')); print('helm values/chart valid')"
-      # SBOM (best-effort in CI; see docs/security.md for the release process)
+      # SBOM (v1.1): generated on every push/PR and verified — a
+      # missing, empty or invalid SBOM fails the build. It was
+      # best-effort before v1.1; see docs/release.md.
       - uses: anchore/sbom-action@v0
         with: {path: ., format: spdx-json, output-file: sbom.spdx.json}
+      - run: test -s sbom.spdx.json && python3 -c "import json; d=json.load(open('sbom.spdx.json')); assert d.get('SPDXID'), 'sbom.spdx.json has no SPDXID'; print('SBOM ok - %d packages' % len(d.get('packages', [])))"
       - uses: actions/upload-artifact@v4
         with: {name: sbom, path: sbom.spdx.json}

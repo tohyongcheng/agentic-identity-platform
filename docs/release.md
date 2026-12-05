@@ -9,7 +9,7 @@ and README carry the same version; keep them in sync (CI asserts
 the OpenAPI version parses, but the cross-file match is a
 release-checklist item, not automated yet).
 
-Current: **1.0.0**.
+Current: **1.1.0**.
 
 ## CHANGELOG
 
@@ -31,22 +31,35 @@ Signing requires the maintainer's GPG key (see `MAINTAINERS`).
 of a real release, pushed to GitHub, and the DCO sign-off
 (`Signed-off-by`) on every commit is unchanged by tagging.
 
-## SLSA provenance + SBOM
+## SLSA provenance + SBOM (v1.1)
 
 - CI runs `anchore/sbom-action` (SPDX JSON) on every push/PR and
-  uploads `sbom.spdx.json` as an artifact. The SBOM step is
-  best-effort in CI; the release checklist verifies the artifact
-  exists for the tagged commit.
-- SLSA provenance: the release process is the GitHub Actions
-  workflow (`.github/workflows/ci.yml`) — a tagged build's
-  provenance is the workflow run for that tag. A dedicated
-  SLSA-provenance generator (e.g. `slsa-framework/slsa-github-generator`)
-  is a post-1.0 hardening item, not yet wired; do not claim SLSA
-  level 3 until it is.
-- Container images are published to
-  `ghcr.io/tohyongcheng/agentic-identity-platform:<version>`.
-  Image signing with cosign/Sigstore is a post-1.0 item — the
-  release checklist records it as TODO, not as done.
+  **fails the build if `sbom.spdx.json` is missing, empty or has
+  no SPDXID** — the step was best-effort before v1.1 and is now
+  fail-closed. The SBOM artifact is uploaded on every run.
+- `.github/workflows/release.yml` runs on every version tag push
+  (`v*.*.*`):
+  - cross-compiles `server`, `aipd` and `aip` for linux/amd64 and
+    linux/arm64, with SHA-256 checksums;
+  - generates the SBOM (verified, as in CI);
+  - generates **SLSA Build Level 3 provenance** for the binaries
+    via `slsa-framework/slsa-github-generator`
+    (`generator_generic_slsa3.yml@v2.0.0`), attached to the
+    release;
+  - builds the container image, pushes it to
+    `ghcr.io/tohyongcheng/agentic-identity-platform:<version>`,
+    and signs it keylessly with **cosign/Sigstore** (OIDC).
+  - creates the GitHub Release with the binaries, SBOM and
+    checksums.
+- **Honest scope:** the release workflow has not run yet — it
+  runs for the first time on the v1.1.0 tag push. It cannot be
+  executed in a dev VM (it needs GitHub Actions + OIDC +
+  ghcr.io). Verify a release by checking the release page for
+  the provenance attestation and the SBOM, and by running
+  `cosign verify` on the image (command in the release body).
+- Signed tags: releases are still tagged `vX.Y.Z` with a signed
+  tag (`git tag -s v1.1.0 -m "..."`) as above; the release
+  workflow is triggered by that tag push.
 
 ## Release checklist (v1.0)
 
@@ -55,6 +68,9 @@ of a real release, pushed to GitHub, and the DCO sign-off
 3. `openapi.yaml` parses (CI does this) and version matches.
 4. `CHANGELOG.md` entry dated.
 5. `git tag -s vX.Y.Z`, push tag.
-6. Verify the SBOM artifact exists for the tagged run.
-7. Verify the published image digest matches the tag.
+6. Verify the SBOM artifact exists for the tagged run (CI fails
+   the build if it does not — this is a belt-and-braces check).
+7. Verify the published image digest matches the tag and
+   `cosign verify` passes on it; verify the SLSA provenance
+   attestation is attached to the release.
 8. Smoke-test the deployed `/healthz` (and TLS, if enabled).

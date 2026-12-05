@@ -175,3 +175,46 @@ func TestAgentCardIssueVerify(t *testing.T) {
 		t.Fatalf("agent without a card must be 404, got %d", rec.Code)
 	}
 }
+
+// TestAgentCardRevoke (v1.1): revoking a card makes it unverifiable
+// via every serving path, and re-issuing clears the revocation.
+func TestAgentCardRevoke(t *testing.T) {
+	srv, _ := testServer(t)
+	admin := login(t, srv, "admin@acme.example")
+
+	rec := doReq(t, srv, "POST", "/v1/agents/agt/card", map[string]any{
+		"url": "https://agents.example/reviewer", "valid_days": 30,
+	}, admin, nil)
+	if rec.Code != 201 {
+		t.Fatalf("issue card: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(t, srv, "POST", "/v1/agents/agt/card/revoke", nil, admin, nil)
+	if rec.Code != 200 {
+		t.Fatalf("revoke card: %d %s", rec.Code, rec.Body.String())
+	}
+	// GET now refuses the revoked card (410).
+	rec = doReq(t, srv, "GET", "/v1/agents/agt/card", nil, admin, nil)
+	if rec.Code != 410 {
+		t.Fatalf("revoked card must be 410, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(t, srv, "GET", "/.well-known/agent-card.json?agent_id=agt", nil, nil, nil)
+	if rec.Code != 410 {
+		t.Fatalf("revoked well-known card must be 410, got %d", rec.Code)
+	}
+	// Re-issue clears the revocation.
+	rec = doReq(t, srv, "POST", "/v1/agents/agt/card", map[string]any{
+		"url": "https://agents.example/reviewer", "valid_days": 30,
+	}, admin, nil)
+	if rec.Code != 201 {
+		t.Fatalf("re-issue card: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(t, srv, "GET", "/v1/agents/agt/card", nil, admin, nil)
+	if rec.Code != 200 {
+		t.Fatalf("re-issued card must be 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Revoking a card that does not exist is 404.
+	rec = doReq(t, srv, "POST", "/v1/agents/agt2/card/revoke", nil, admin, nil)
+	if rec.Code != 404 {
+		t.Fatalf("revoke missing card must be 404, got %d", rec.Code)
+	}
+}

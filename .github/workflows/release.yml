@@ -1,0 +1,122 @@
+# Release (v1.1): runs on every version tag push (vX.Y.Z).
+#
+# What it does, in order:
+#   1. build — cross-compiles server/aipd/aip for linux/amd64 and
+#      linux/arm64, generates the SBOM (SPDX JSON, verified
+#      non-empty), and publishes the artifact hashes for provenance.
+#   2. provenance — SLSA Build Level 3 provenance for those
+#      artifacts via slsa-framework/slsa-github-generator
+#      (generic generator), attached to the release.
+#   3. image — builds the container image, pushes it to
+#      ghcr.io/tohyongcheng/agentic-identity-platform:<version>,
+#      and signs it keylessly with cosign/Sigstore (OIDC).
+#   4. release — creates the GitHub Release with the binaries,
+#      SBOM and checksums.
+#
+# Honest scope: this workflow has not run yet — it runs for the
+# first time on the first v1.1.0 tag push. It cannot be executed
+# in a dev VM (it needs GitHub Actions + OIDC + ghcr.io). Verify
+# a release by checking the release page for: the provenance
+# attestation, the SBOM artifact, and `cosign verify` on the image
+# (see docs/release.md).
+name: Release
+on:
+  push:
+    tags:
+      - "v*.*.*"
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+  attestations: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      hashes: ${{ steps.hash.outputs.hashes }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: "1.24"}
+      - run: gofmt -l . | tee /dev/stderr | grep -q . && exit 1 || true
+      - run: go vet ./...
+      - run: go test ./... -count=1 -race
+      - name: Build binaries
+        run: |
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            for bin in server aipd aip; do
+              CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w" -o dist/${bin}-linux-${arch} ./cmd/${bin}
+            done
+          done
+          (cd dist && sha256sum * > SHA256SUMS)
+      - name: SBOM
+        uses: anchore/sbom-action@v0
+        with: {path: ., format: spdx-json, output-file: sbom.spdx.json}
+      - name: Verify SBOM
+        run: test -s sbom.spdx.json && python3 -c "import json; d=json.load(open('sbom.spdx.json')); assert d.get('SPDXID'), 'sbom.spdx.json has no SPDXID'; print('SBOM ok - %d packages' % len(d.get('packages', [])))"
+      - name: Artifact hashes for SLSA provenance
+        id: hash
+        run: |
+          cp dist/SHA256SUMS .
+          cp sbom.spdx.json dist/
+          echo "hashes=$(base64 -w0 SHA256SUMS)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with: {name: dist, path: dist/}
+  provenance:
+    needs: [build]
+    permissions:
+      actions: read
+      id-token: write
+      contents: write
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.0.0
+    with:
+      base64-subjects: "${{ needs.build.outputs.hashes }}"
+      upload-assets: true
+  image:
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      digest: ${{ steps.build-push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push image
+        id: build-push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/tohyongcheng/agentic-identity-platform:${{ github.ref_name }},ghcr.io/tohyongcheng/agentic-identity-platform:latest
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign image (keyless, Sigstore)
+        run: cosign sign --yes ghcr.io/tohyongcheng/agentic-identity-platform@${{ steps.build-push.outputs.digest }}
+  release:
+    needs: [build, provenance, image]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: dist, path: dist}
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*
+          body: |
+            Agentic Identity Platform ${{ github.ref_name }}.
+            Binaries (linux/amd64, linux/arm64), SBOM (sbom.spdx.json),
+            checksums (SHA256SUMS) and SLSA provenance are attached.
+            The container image ghcr.io/tohyongcheng/agentic-identity-platform:${{ github.ref_name }}
+            is signed keylessly with cosign — verify with:
+            `cosign verify ghcr.io/tohyongcheng/agentic-identity-platform:${{ github.ref_name }} --certificate-identity-regexp '.*' --certificate-oidc-issuer https://token.actions.githubusercontent.com`

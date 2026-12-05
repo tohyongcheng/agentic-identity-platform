@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agentic Identity Platform API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     Provider-agnostic agentic identity security. Token exchange (RFC 8693-style),
     machine-secret minting, cascading revocation, multi-tenancy, policy and
@@ -354,8 +354,10 @@ paths:
   /v1/tools/{id}/revoke:
     post: {summary: "Tool registry — revoke a tool; revoked tools can never be called again", responses: {"200": {description: ok}, "404": {description: not found}}}
   /v1/agents/{id}/card:
-    get: {summary: "Signed agent card — get the agent's Ed25519-signed A2A card (verified before serving)", responses: {"200": {description: SignedCard}, "404": {description: no card}, "410": {description: card invalid}}}
+    get: {summary: "Signed agent card — get the agent's Ed25519-signed A2A card (verified before serving)", responses: {"200": {description: SignedCard}, "404": {description: no card}, "410": {description: card revoked or invalid}}}
     post: {summary: "Signed agent card — issue a signed A2A card for an agent (Admin/SecOps/AgentOwner)", responses: {"201": {description: SignedCard}, "404": {description: agent not found}}}
+  /v1/agents/{id}/card/revoke:
+    post: {summary: "Signed agent card — revoke a card; revoked cards are refused by every serving path and survive restart (v1.1); re-issuing clears the revocation", responses: {"200": {description: ok}, "404": {description: no card}}}
   /.well-known/agent-card.json:
     get: {summary: "A2A discovery — public signed agent card for ?agent_id=…", responses: {"200": {description: SignedCard}, "404": {description: no card}, "410": {description: card invalid}}}
   /mcp:

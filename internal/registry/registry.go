@@ -108,7 +108,30 @@ type SignedCard struct {
 	Card      AgentCard `json:"card"`
 	Signature string    `json:"signature"`  // base64 Ed25519 signature over canonical card JSON
 	PublicKey string    `json:"public_key"` // base64 Ed25519 public key of the issuer
+	Revoked   bool      `json:"revoked,omitempty"`
 }
+
+// Store is the persistence seam for the registry (v1.1). The
+// in-memory Registry is the cache of record; when a Store is set,
+// every Register / IssueCard / Revoke / RevokeCard writes through
+// to it, and LoadFromStore repopulates the cache at startup, so
+// tools and cards survive a restart in server mode (Postgres).
+// In local mode no Store is set and the registry stays in-memory.
+type Store interface {
+	PutTool(t *Tool) error
+	GetTool(id string) (*Tool, bool, error)
+	ListTools(tenantID string) ([]*Tool, error)
+	ListAllTools() ([]*Tool, error)
+	PutCard(c *SignedCard) error
+	GetCard(agentID string) (*SignedCard, bool, error)
+	ListCards() ([]*SignedCard, error)
+	ListRevokedCards(tenantID string) ([]*SignedCard, error)
+	RevokeCard(agentID, tenantID string) error
+}
+
+var (
+	ErrCardRevoked = errors.New("registry: agent card revoked")
+)
 
 // canonicalCardJSON is the signed bytes: fixed struct field order,
 // so signing and verification always hash the same bytes.
@@ -123,8 +146,59 @@ type Registry struct {
 	tools map[string]*Tool       // by tool ID
 	byKey map[string]string      // tenantID + "\x00" + name -> tool ID
 	cards map[string]*SignedCard // by agent ID
-	priv  ed25519.PrivateKey
-	pub   ed25519.PublicKey
+	// revokedCards remembers revoked agent cards (by agent ID), so
+	// a revoked card is never trusted again — even one loaded from
+	// the store at startup.
+	revokedCards map[string]bool
+	priv         ed25519.PrivateKey
+	pub          ed25519.PublicKey
+	// store, when set, is the durable backend (Postgres, v1.1).
+	store Store
+}
+
+// SetStore installs the durable backend and loads its contents
+// into the in-memory cache. Call once at startup, before serving.
+func (r *Registry) SetStore(s Store) error {
+	r.mu.Lock()
+	r.store = s
+	r.mu.Unlock()
+	if s == nil {
+		return nil
+	}
+	return r.LoadFromStore()
+}
+
+// LoadFromStore repopulates the in-memory cache from the durable
+// backend (tools + cards, including revoked cards so revocation
+// survives a restart).
+func (r *Registry) LoadFromStore() error {
+	r.mu.RLock()
+	s := r.store
+	r.mu.RUnlock()
+	if s == nil {
+		return nil
+	}
+	tools, err := s.ListAllTools()
+	if err != nil {
+		return err
+	}
+	cards, err := s.ListCards()
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, t := range tools {
+		r.tools[t.ID] = t
+		r.byKey[t.TenantID+"\x00"+t.Name] = t.ID
+	}
+	for _, c := range cards {
+		r.cards[c.Card.AgentID] = c
+		if c.Revoked {
+			r.revokedCards[c.Card.AgentID] = true
+		}
+	}
+	return nil
 }
 
 // New creates a Registry. seed, when 32 bytes, is the Ed25519 seed
@@ -139,11 +213,12 @@ func New(seed []byte) *Registry {
 		_, priv, _ = ed25519.GenerateKey(rand.Reader)
 	}
 	return &Registry{
-		tools: map[string]*Tool{},
-		byKey: map[string]string{},
-		cards: map[string]*SignedCard{},
-		priv:  priv,
-		pub:   priv.Public().(ed25519.PublicKey),
+		tools:        map[string]*Tool{},
+		byKey:        map[string]string{},
+		cards:        map[string]*SignedCard{},
+		revokedCards: map[string]bool{},
+		priv:         priv,
+		pub:          priv.Public().(ed25519.PublicKey),
 	}
 }
 
@@ -170,6 +245,14 @@ func (r *Registry) Register(id, tenantID, name, description string, inputSchema 
 		InputSchema: inputSchema, Audience: audience, Version: version,
 		DescriptionHash: DescriptionHashFor(name, description, inputSchema),
 		RegisteredBy:    registeredBy, CreatedAt: time.Now(),
+	}
+	// Write through to the durable backend first (v1.1): a
+	// registration that cannot be persisted is not registered.
+	st := r.store
+	if st != nil {
+		if err := st.PutTool(t); err != nil {
+			return nil, err
+		}
 	}
 	r.tools[id] = t
 	r.byKey[key] = id
@@ -223,6 +306,13 @@ func (r *Registry) Revoke(id, tenantID string) error {
 	if t.TenantID != tenantID {
 		return ErrToolNotFound // do not leak cross-tenant existence
 	}
+	if r.store != nil {
+		revoked := *t
+		revoked.Revoked = true
+		if err := r.store.PutTool(&revoked); err != nil {
+			return err
+		}
+	}
 	t.Revoked = true
 	return nil
 }
@@ -267,7 +357,14 @@ func (r *Registry) IssueCard(card AgentCard) (*SignedCard, error) {
 		PublicKey: base64.StdEncoding.EncodeToString(r.pub),
 	}
 	r.mu.Lock()
+	if r.store != nil {
+		if err := r.store.PutCard(signed); err != nil {
+			r.mu.Unlock()
+			return nil, err
+		}
+	}
 	r.cards[card.AgentID] = signed
+	delete(r.revokedCards, card.AgentID) // re-issue clears a revocation
 	r.mu.Unlock()
 	return signed, nil
 }
@@ -280,6 +377,27 @@ func (r *Registry) Card(agentID string) (*SignedCard, bool) {
 	return c, ok
 }
 
+// RevokeCard revokes an agent's signed card (v1.1). A revoked
+// card never verifies again — VerifyCard refuses it, and the
+// revocation is durable in the store, so it survives a restart.
+// Re-issuing a card for the same agent clears the revocation.
+func (r *Registry) RevokeCard(agentID, tenantID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c, ok := r.cards[agentID]
+	if !ok || c.Card.TenantID != tenantID {
+		return ErrCardNotFound
+	}
+	if r.store != nil {
+		if err := r.store.RevokeCard(agentID, tenantID); err != nil {
+			return err
+		}
+	}
+	r.revokedCards[agentID] = true
+	c.Revoked = true
+	return nil
+}
+
 // VerifyCard checks a signed card: it must be signed by this
 // platform's key, the signature must verify over the canonical card
 // JSON, and the card must not be expired. The embedded public key
@@ -288,6 +406,12 @@ func (r *Registry) Card(agentID string) (*SignedCard, bool) {
 func (r *Registry) VerifyCard(signed *SignedCard) error {
 	if signed == nil {
 		return ErrCardNotFound
+	}
+	r.mu.RLock()
+	revoked := r.revokedCards[signed.Card.AgentID]
+	r.mu.RUnlock()
+	if revoked || signed.Revoked {
+		return ErrCardRevoked
 	}
 	if signed.PublicKey != base64.StdEncoding.EncodeToString(r.pub) {
 		return ErrCardIssuer
