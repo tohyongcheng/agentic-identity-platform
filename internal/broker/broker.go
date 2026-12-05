@@ -507,7 +507,7 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 			return nil, err
 		}
 	}
-	b.audit(grant, req, "exchange", "allow", "provider="+providerName+" audience="+req.Audience)
+	b.auditExchangeAllow(grant, req, providerName, expiresIn)
 	res = &ExchangeResult{
 		AccessToken: token, TokenType: "Bearer", ExpiresIn: expiresIn,
 		Audience: req.Audience, Provider: providerName, Demo: providerName == "demo",
@@ -798,7 +798,27 @@ func (b *Broker) audit(g *store.Grant, req ExchangeRequest, action, decision, de
 	b.DB.AuditAppend(&store.AuditEvent{
 		ID: fmt.Sprintf("evt_%d", time.Now().UnixNano()), Timestamp: b.now(),
 		TenantID: g.TenantID, Actor: agent, Subject: g.UserID, ActChain: req.ActChain,
-		GrantID: g.ID, Action: action, Destination: req.Audience, Decision: decision, Detail: detail,
+		GrantID: g.ID, PermissionSet: g.PermissionSet, Action: action,
+		Arguments:   store.RedactArguments(req.Arguments),
+		Destination: req.Audience, Decision: decision, Detail: detail,
+	})
+}
+
+// auditExchangeAllow records a successful exchange, including the
+// expiry of the token that was minted (spec §11).
+func (b *Broker) auditExchangeAllow(g *store.Grant, req ExchangeRequest, providerName string, expiresIn int) {
+	agent := ""
+	if a, ok := b.DB.Agent(g.AgentID); ok {
+		agent = a.SPIFFEID
+	}
+	exp := b.now().Add(time.Duration(expiresIn) * time.Second)
+	b.DB.AuditAppend(&store.AuditEvent{
+		ID: fmt.Sprintf("evt_%d", time.Now().UnixNano()), Timestamp: b.now(),
+		TenantID: g.TenantID, Actor: agent, Subject: g.UserID, ActChain: req.ActChain,
+		GrantID: g.ID, PermissionSet: g.PermissionSet, Action: "exchange",
+		Arguments:      store.RedactArguments(req.Arguments),
+		TokenExpiresAt: &exp, Destination: req.Audience, Decision: "allow",
+		Detail: "provider=" + providerName + " audience=" + req.Audience,
 	})
 }
 

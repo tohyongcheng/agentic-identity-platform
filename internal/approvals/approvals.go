@@ -59,11 +59,24 @@ func (s *Service) policiesFor(tenantID string) []*store.Policy {
 }
 
 func (s *Service) audit(a *store.Approval, actor, action, decision, detail string) {
+	permissionSet := ""
+	if g, ok := s.DB.Grant(a.GrantID); ok {
+		permissionSet = g.PermissionSet
+	}
+	// Approver is the human who released the call — only meaningful
+	// on the approve/deny events (spec §11); the request, expiry
+	// and consume events have no approver.
+	approver := ""
+	if action == "approval_approved" || action == "approval_denied" {
+		approver = actor
+	}
 	s.DB.AuditAppend(&store.AuditEvent{
 		ID: fmt.Sprintf("evt_%d", s.now().UnixNano()), Timestamp: s.now(),
 		TenantID: a.TenantID, Actor: actor, Subject: a.UserID, GrantID: a.GrantID,
+		PermissionSet: permissionSet, Approver: approver,
 		Action: action, Tool: a.Tool, Destination: a.Destination,
-		Decision: decision, Detail: detail,
+		Arguments: store.RedactArguments(a.Arguments),
+		Decision:  decision, Detail: detail,
 	})
 }
 

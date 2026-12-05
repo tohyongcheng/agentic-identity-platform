@@ -45,7 +45,12 @@ type Server struct {
 	// mode); nil when no team server is configured.
 	AuditSync *auditsync.Syncer
 	// SyncToken is the bearer token accepted by POST /v1/audit/sync.
-	SyncToken       string
+	SyncToken string
+	// SIEMExporter is the configured SIEM sink (file and/or webhook).
+	// Nil when no SIEM is configured; the store's exporter is set
+	// from this in main. Export failures never fail the call that
+	// produced the event — see internal/audit.
+	SIEMExporter    store.AuditExporter
 	DevLoginEnabled bool
 	Mode            string // "server" | "local" (laptop)
 	TeamServer      string // team server URL for audit sync in local mode; "" = none
@@ -446,7 +451,7 @@ func (s *Server) GatewayCall(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if dec.Decision != policy.Allow {
-			s.DB.AuditAppend(&store.AuditEvent{ID: NewID("evt"), Timestamp: time.Now(), TenantID: grant.TenantID, Actor: body.AgentID, GrantID: grant.ID, Action: "gateway_call", Tool: body.Tool, Destination: body.Audience, Decision: "deny", Detail: dec.Reason})
+			s.DB.AuditAppend(&store.AuditEvent{ID: NewID("evt"), Timestamp: time.Now(), TenantID: grant.TenantID, Actor: body.AgentID, GrantID: grant.ID, PermissionSet: grant.PermissionSet, Action: "gateway_call", Tool: body.Tool, Destination: body.Audience, Arguments: store.RedactArguments(body.Arguments), Decision: "deny", Detail: dec.Reason})
 			writeErr(w, 403, "policy_denied", dec.Reason)
 			return
 		}
@@ -500,7 +505,8 @@ func (s *Server) GatewayCall(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, "upstream_failed", err.Error())
 		return
 	}
-	s.DB.AuditAppend(&store.AuditEvent{ID: NewID("evt"), Timestamp: time.Now(), TenantID: grant.TenantID, Actor: body.AgentID, GrantID: grant.ID, Action: "gateway_call", Tool: body.Tool, Destination: body.Audience, Decision: "allow", Detail: fmt.Sprintf("upstream %d, token redacted to placeholder", status)})
+	expiry := time.Now().Add(time.Duration(ex.ExpiresIn) * time.Second)
+	s.DB.AuditAppend(&store.AuditEvent{ID: NewID("evt"), Timestamp: time.Now(), TenantID: grant.TenantID, Actor: body.AgentID, GrantID: grant.ID, PermissionSet: grant.PermissionSet, Action: "gateway_call", Tool: body.Tool, Destination: body.Audience, Arguments: store.RedactArguments(body.Arguments), TokenExpiresAt: &expiry, Decision: "allow", Detail: fmt.Sprintf("upstream %d, token redacted to placeholder", status)})
 	writeJSON(w, 200, map[string]any{"status": status, "body": string(respBody), "demo": ex.Demo})
 }
 
@@ -892,6 +898,9 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/audit/sync", s.ReceiveAuditSync)
 	mux.HandleFunc("/v1/audit/sync-now", s.SyncAuditNow)
 	mux.HandleFunc("/v1/audit/sync/status", s.AuditSyncStatus)
+	mux.HandleFunc("/v1/audit/verify", s.AuditVerify)
+	mux.HandleFunc("/v1/audit/prune", s.AuditPrune)
+	mux.HandleFunc("/v1/audit/export-now", s.AuditExportNow)
 
 	mux.HandleFunc("/v1/exchange", s.Exchange)
 	mux.HandleFunc("/v1/mint", s.Mint)

@@ -12,6 +12,14 @@ import (
 // or the gateway key. Events are deduped by ID — a retried batch
 // cannot double-count — and appended as stored. The response reports
 // accepted vs duplicates so the sender can advance its watermark.
+//
+// v0.4c: an incoming event that carries a hash is verified
+// standalone (its hash must recompute from its own fields) before
+// it is accepted; a tampered event is rejected and counted, never
+// stored. Accepted events are then re-chained into this server's
+// own per-tenant chain (new Seq/PrevHash/Hash) — the copy is a
+// transport-trusted replica, and the source instance remains
+// authoritative for its own chain.
 func (s *Server) ReceiveAuditSync(w http.ResponseWriter, r *http.Request) {
 	if s.SyncToken == "" && s.GatewayKey == "" {
 		writeErr(w, 503, "sync_not_configured", "audit sync not configured (set AIP_SYNC_TOKEN)")
@@ -40,7 +48,7 @@ func (s *Server) ReceiveAuditSync(w http.ResponseWriter, r *http.Request) {
 	for _, e := range s.DB.AuditList("", 10000) {
 		existing[e.ID] = true
 	}
-	accepted, duplicates := 0, 0
+	accepted, duplicates, rejected := 0, 0, 0
 	for _, e := range body.Events {
 		if e == nil || e.ID == "" {
 			continue
@@ -49,11 +57,15 @@ func (s *Server) ReceiveAuditSync(w http.ResponseWriter, r *http.Request) {
 			duplicates++
 			continue
 		}
+		if e.Hash != "" && store.ComputeAuditHash(e) != e.Hash {
+			rejected++
+			continue
+		}
 		s.DB.AuditAppend(e)
 		existing[e.ID] = true
 		accepted++
 	}
-	writeJSON(w, 200, map[string]any{"accepted": accepted, "duplicates": duplicates})
+	writeJSON(w, 200, map[string]any{"accepted": accepted, "duplicates": duplicates, "rejected": rejected})
 }
 
 // SyncAuditNow triggers an audit sync push from this instance to its

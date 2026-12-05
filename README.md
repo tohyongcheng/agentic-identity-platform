@@ -89,7 +89,7 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 | OPA/Cedar policy engine | Built-in (default), OPA client, Cedar-compatible subset — all fail closed |
 | E2B/Daytona/Modal/Vercel/Cloudflare/Microsandbox adapters | Written, not live-tested (no credentials) |
 | Live Northflank / E2B / Daytona / Modal / Vercel / Cloudflare / Microsandbox API calls | Adapters record sessions + return egress config; live API calls are v0.4 |
-| Audit sync to team server (local mode) | Implemented (watermarked, deduped, tested); signed audit (hash chain) is v1.0 |
+| Audit sync to team server (local mode) | Implemented (watermarked, deduped, tested); **signed audit (hash chain) implemented in v0.4c** — see `docs/audit.md` |
 | Secure Enclave / TPM-backed keys | Keychain / Secret Service where available; v0.1 reports the actual backend honestly |
 | Step-up approval workflow | Implemented in v0.4a (202 → approve/deny → resume once; critical = two approvers); approver push notification is a follow-up — see `docs/approvals.md` |
 | Rate limiting / abuse controls | Implemented in v0.4b — per-agent/grant/destination token buckets, 429 + Retry-After, breach audited + metered; see `docs/rate-limiting.md` |

@@ -16,6 +16,7 @@
 // AIP_DPOP_KEY (base64 32-byte Ed25519 seed; ephemeral per process
 // when unset), AIP_PROOF_ENFORCE (true = require a DPoP proof on
 // every exchange),
+// AIP_SIEM_FILE, AIP_SIEM_WEBHOOK_URL, AIP_SIEM_WEBHOOK_TOKEN,
 // NORTHFLANK_API_URL, NORTHFLANK_EGRESS_PROXY_URL, NORTHFLANK_API_TOKEN,
 // DATABASE_URL (Postgres store; empty = file store), AIP_PDP
 // (builtin|opa|cedar), AIP_OPA_URL, AIP_CEDAR_POLICIES (file),
@@ -39,6 +40,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/adapters"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/api"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/attest"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/audit"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auditsync"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
@@ -335,6 +337,30 @@ func main() {
 		log.Printf("audit sync configured: team server %s", ts)
 	}
 
+	// SIEM export (v0.4c, spec §11): near-real-time export of the
+	// chained audit log. AIP_SIEM_FILE appends JSONL; AIP_SIEM_WEBHOOK_URL
+	// POSTs each event (AIP_SIEM_WEBHOOK_TOKEN as bearer). Both may be
+	// set. Export is best-effort — a dead sink never blocks the call
+	// that produced the event; POST /v1/audit/export-now re-sends.
+	var siemSinks []store.AuditExporter
+	if f := os.Getenv("AIP_SIEM_FILE"); f != "" {
+		siemSinks = append(siemSinks, &audit.FileSink{Path: f})
+		log.Printf("siem export: file %s", f)
+	}
+	if u := os.Getenv("AIP_SIEM_WEBHOOK_URL"); u != "" {
+		siemSinks = append(siemSinks, &audit.WebhookSink{URL: u, Token: os.Getenv("AIP_SIEM_WEBHOOK_TOKEN"), RetryOnce: true})
+		log.Printf("siem export: webhook %s", u)
+	}
+	var siemExporter store.AuditExporter
+	if len(siemSinks) == 1 {
+		siemExporter = &audit.CountingExporter{Inner: siemSinks[0]}
+	} else if len(siemSinks) > 1 {
+		siemExporter = &audit.CountingExporter{Inner: &audit.MultiExporter{Sinks: siemSinks}}
+	}
+	if siemExporter != nil {
+		db.SetAuditExporter(siemExporter)
+	}
+
 	srv := &api.Server{
 		DB: db, Vault: vlt, Broker: br, PDP: pdp, Attestor: attestor,
 		Sessions: auth.NewSessionManager(os.Getenv("AIP_SESSION_SECRET")),
@@ -353,6 +379,7 @@ func main() {
 		SCIM:            scimSvc,
 		AuditSync:       auditSync,
 		SyncToken:       os.Getenv("AIP_SYNC_TOKEN"),
+		SIEMExporter:    siemExporter,
 		DevLoginEnabled: env("AIP_DEV_LOGIN", "true") == "true",
 		Mode:            *mode,
 		TeamServer:      os.Getenv("AIP_TEAM_SERVER"),

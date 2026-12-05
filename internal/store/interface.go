@@ -9,6 +9,8 @@
 // they are flushed by DB.Save().
 package store
 
+import "time"
+
 // Store is the full persistence interface for the platform. List
 // methods return results sorted by ID for determinism. A tenantID of
 // "" means "all tenants" (admin / cross-tenant lookup paths only —
@@ -64,6 +66,18 @@ type Store interface {
 
 	AuditAppend(*AuditEvent)
 	AuditList(tenantID string, limit int) []*AuditEvent
+
+	// AuditVerify verifies a tenant's hash chain ("" = all tenants)
+	// and returns its head hash and event count. A tampered,
+	// reordered or dropped event is an error.
+	AuditVerify(tenantID string) (head string, count int, err error)
+	// AuditPrune deletes a tenant's events older than before,
+	// keeping the retention anchor so the remaining chain still
+	// verifies. It returns the number pruned.
+	AuditPrune(tenantID string, before time.Time) (int, error)
+	// SetAuditExporter installs the SIEM exporter called after
+	// every chained audit event (nil disables export).
+	SetAuditExporter(AuditExporter)
 
 	// Save persists pending state (file DB). Postgres writes are
 	// immediate, so its Save is a no-op. Load loads persisted state

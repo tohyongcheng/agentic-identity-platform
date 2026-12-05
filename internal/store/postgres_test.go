@@ -195,6 +195,43 @@ func runStoreConformance(t *testing.T, s Store) {
 	if len(s.AuditList("tnt-a", 1)) != 1 {
 		t.Fatal("audit limit must be respected")
 	}
+
+	// Audit hash chain (v0.4c, spec §11): per-tenant sequence and
+	// linkage, new fields round-trip, verify passes, tamper fails,
+	// retention pruning keeps the chain verifiable.
+	chain := s.AuditList("tnt-a", 10)
+	byID := map[string]*AuditEvent{}
+	for _, e := range chain {
+		byID[e.ID] = e
+	}
+	if byID["e1"].Seq != 1 || byID["e3"].Seq != 2 || byID["e3"].PrevHash != byID["e1"].Hash || byID["e1"].Hash == "" {
+		t.Fatalf("audit events must be hash-chained per tenant, got %+v", chain)
+	}
+	if head, n, err := s.AuditVerify("tnt-a"); err != nil || n != 2 || head != byID["e3"].Hash {
+		t.Fatalf("audit verify must pass, got head=%q n=%d err=%v", head, n, err)
+	}
+	// New fields round-trip through the backend.
+	s.AuditAppend(&AuditEvent{ID: "e4", Timestamp: now, TenantID: "tnt-a", Actor: "a",
+		Action: "exchange", Decision: "allow", PermissionSet: "Read GitHub",
+		Approver: "boss@example.com", Arguments: map[string]any{"to": "b@example.com"},
+		DataClassification: "internal"})
+	e4 := s.AuditList("tnt-a", 1)[0]
+	if e4.PermissionSet != "Read GitHub" || e4.Approver != "boss@example.com" ||
+		e4.Arguments["to"] != "b@example.com" || e4.DataClassification != "internal" {
+		t.Fatalf("new audit fields must round-trip, got %+v", e4)
+	}
+	if head, n, err := s.AuditVerify("tnt-a"); err != nil || n != 3 || head != e4.Hash {
+		t.Fatalf("audit verify must pass after new-field event, got head=%q n=%d err=%v", head, n, err)
+	}
+	// Retention prune: old events go, the chain still verifies.
+	old := &AuditEvent{ID: "e-old", Timestamp: now.Add(-200 * 24 * time.Hour), TenantID: "tnt-a", Actor: "a", Action: "login", Decision: "allow"}
+	s.AuditAppend(old)
+	if n, err := s.AuditPrune("tnt-a", now.Add(-90*24*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("audit prune must remove 1 old event, got n=%d err=%v", n, err)
+	}
+	if _, _, err := s.AuditVerify("tnt-a"); err != nil {
+		t.Fatalf("audit chain must verify after prune: %v", err)
+	}
 }
 
 func TestPostgresStoreConformance(t *testing.T) {

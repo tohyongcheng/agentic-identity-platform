@@ -238,7 +238,9 @@ paths:
     get: {summary: List policies, responses: {"200": {description: ok}}}
     post: {summary: Create policy, responses: {"201": {description: created}}}
   /v1/audit:
-    get: {summary: Audit log (newest first), responses: {"200": {description: ok}}}
+    get: {summary: Audit log (newest first, hash-chained per tenant), responses: {"200": {description: ok}}}
+  /v1/audit/verify:
+    get: {summary: "Verify a tenant's audit hash chain (409 verified:false when tampered)", responses: {"200": {description: "{verified:true, head, count}"}, "401": {description: unauthenticated}, "409": {description: chain broken — error names the first broken link}}}
   /v1/secrets/rotate:
     post: {summary: "Rotate a named secret (Tenant Admin / SecOps) — response has name + version only, never a value", responses: {"200": {description: ok}, "403": {description: forbidden}}}
   /v1/secrets/revoke-all:
@@ -277,7 +279,11 @@ paths:
   /scim/v2/ServiceProviderConfig:
     get: {summary: "SCIM 2.0 — service provider config (honest: patch + filter supported; bulk, etag, sort unsupported)", responses: {"200": {description: ok}}}
   /v1/audit/sync:
-    post: {summary: "Audit sync receive — batch of audit events from a local instance, deduped by event ID (sync token or gateway key)", responses: {"200": {description: "{accepted, duplicates}"}, "401": {description: unauthorized}, "503": {description: sync not configured}}}
+    post: {summary: "Audit sync receive — batch of audit events from a local instance, deduped by event ID (sync token or gateway key); incoming hashes verified standalone, tampered events rejected", responses: {"200": {description: "{accepted, duplicates, rejected}"}, "401": {description: unauthorized}, "503": {description: sync not configured}}}
+  /v1/audit/prune:
+    post: {summary: "Audit retention prune (Admin/SecOps) — deletes a tenant's events older than retention; anchor kept so the chain still verifies", responses: {"200": {description: "{tenant_id, pruned, before}"}, "403": {description: forbidden}}}
+  /v1/audit/export-now:
+    post: {summary: "Re-export chained audit events to the configured SIEM sink(s) (Admin/SecOps)", responses: {"200": {description: "{exported}"}, "502": {description: sink failed}, "503": {description: no SIEM configured}}}
   /v1/audit/sync-now:
     post: {summary: "Audit sync now — push queued local events to the team server (Admin/SecOps)", responses: {"200": {description: "{accepted, pending}"}, "503": {description: no team server configured}}}
   /v1/audit/sync/status:
