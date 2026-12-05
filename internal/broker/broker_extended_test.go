@@ -1,11 +1,13 @@
 package broker
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/tohyongcheng/agentic-identity-platform/internal/attest"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/vault"
 )
@@ -264,4 +266,42 @@ func TestMintLeaseIsAudited(t *testing.T) {
 	if !found {
 		t.Fatal("mint must be audited")
 	}
+}
+
+// --- v0.2: attestation enforcement ---
+
+func TestExchangeWithLocalAttestor(t *testing.T) {
+	b, _, _ := fixture(t)
+	b.Attestor = attest.LocalAttestor{}
+	if _, err := exch(b, "grt", "api.github.com"); err != nil {
+		t.Fatalf("exchange with local attestor must succeed: %v", err)
+	}
+}
+
+func TestExchangeAttestationMismatchDenied(t *testing.T) {
+	b, db, _ := fixture(t)
+	// Agent registered with a different SPIFFE ID than the attestor
+	// will attest: use a fake attestor that attests another identity.
+	b.Attestor = &mismatchAttestor{}
+	if _, err := exch(b, "grt", "api.github.com"); err == nil {
+		t.Fatal("exchange must be denied when attestation does not match the registered SPIFFE ID")
+	}
+	// Denial must be audited.
+	found := false
+	for _, e := range db.AuditList("", 100) {
+		if e.Action == "exchange" && e.Decision == "deny" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("attestation denial must be audited")
+	}
+}
+
+type mismatchAttestor struct{}
+
+func (mismatchAttestor) Name() string { return "mismatch" }
+func (mismatchAttestor) Attest(_ context.Context, req attest.AttestRequest) (*attest.Attestation, error) {
+	return &attest.Attestation{SPIFFEID: "spiffe://acme.example/agents/other",
+		SVID: attest.SVID{SPIFFEID: "spiffe://acme.example/agents/other", Type: "x509", ExpiresAt: time.Now().Add(time.Hour)}}, nil
 }

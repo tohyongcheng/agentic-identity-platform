@@ -43,7 +43,7 @@ func TestExchangeSuccess(t *testing.T) {
 	if !res.Demo || res.ExpiresIn != 300 || res.Audience != "api.github.com" {
 		t.Fatalf("unexpected result %+v", res)
 	}
-	if len(b.DB.Audit) == 0 {
+	if len(b.DB.AuditList("", 10000)) == 0 {
 		t.Fatal("exchange must write an audit event")
 	}
 }
@@ -73,7 +73,7 @@ func TestRevokeAgentCascades(t *testing.T) {
 	if err != nil || n < 2 {
 		t.Fatalf("expected cascade, got n=%d err=%v", n, err)
 	}
-	if !b.DB.Grants["grt"].Revoked {
+	if g, _ := b.DB.Grant("grt"); !g.Revoked {
 		t.Fatal("grant should be revoked by agent cascade")
 	}
 }
@@ -84,7 +84,7 @@ func TestMintLease(t *testing.T) {
 	if err != nil || l.Value == "" {
 		t.Fatalf("mint lease: %v", err)
 	}
-	if _, ok := b.DB.Leases[l.ID]; !ok {
+	if _, ok := b.DB.Lease(l.ID); !ok {
 		t.Fatal("lease not recorded")
 	}
 }

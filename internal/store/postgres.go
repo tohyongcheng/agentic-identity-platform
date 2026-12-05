@@ -1,0 +1,714 @@
+// Package store: PostgresStore — the durable server-mode backend.
+//
+// PostgresStore implements Store on top of a RowQuerier (a narrow
+// interface over database/sql). The real wiring (cmd/server) opens a
+// *sql.DB with the pgx stdlib driver (github.com/jackc/pgx/v5/stdlib,
+// BSD-licensed, free) when DATABASE_URL is set; tests use FakeQuerier
+// (postgres_fake.go), an in-memory querier that records every
+// statement and answers from canned rows.
+//
+// Honest scope: no live Postgres was available in the dev VM (no
+// psql, no Docker, no server), so the SQL here is verified against
+// the fake only — statement text, argument binding, tenant scoping
+// and row mapping. It is NOT claimed as live-tested against a real
+// Postgres. Run the migration + the conformance tests in
+// postgres_conformance_test.go against a real Postgres before
+// relying on it in production (see docs/deployment.md).
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+)
+
+// RowQuerier is the narrow SQL surface PostgresStore needs. *sql.DB
+// (via sqlAdapter) and FakeQuerier both implement it.
+type RowQuerier interface {
+	Exec(ctx context.Context, query string, args ...any) error
+	Query(ctx context.Context, query string, args ...any) ([]map[string]any, error)
+	QueryRow(ctx context.Context, query string, args ...any) (map[string]any, error)
+}
+
+// sqlAdapter adapts *sql.DB to RowQuerier, converting rows to maps.
+type sqlAdapter struct{ db *sql.DB }
+
+func (a *sqlAdapter) Exec(ctx context.Context, query string, args ...any) error {
+	_, err := a.db.ExecContext(ctx, query, args...)
+	return err
+}
+
+func (a *sqlAdapter) Query(ctx context.Context, query string, args ...any) ([]map[string]any, error) {
+	rows, err := a.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	var out []map[string]any
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		m := make(map[string]any, len(cols))
+		for i, c := range cols {
+			m[c] = vals[i]
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (a *sqlAdapter) QueryRow(ctx context.Context, query string, args ...any) (map[string]any, error) {
+	rows, err := a.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, sql.ErrNoRows
+	}
+	return rows[0], nil
+}
+
+// OpenPostgres opens a real Postgres connection (pgx stdlib driver),
+// runs migrations and returns a PostgresStore. Callers pass the
+// DATABASE_URL (postgres://...). The driver import lives in
+// postgres_driver.go so tests that use only the fake do not need it.
+func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
+	db, err := openSQLDB(dsn)
+	if err != nil {
+		return nil, err
+	}
+	s := NewPostgresStoreWithQuerier(&sqlAdapter{db: db})
+	if err := s.Migrate(ctx); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// PostgresStore is a Store backed by Postgres.
+type PostgresStore struct {
+	q RowQuerier
+}
+
+func NewPostgresStoreWithQuerier(q RowQuerier) *PostgresStore { return &PostgresStore{q: q} }
+
+var _ Store = (*PostgresStore)(nil)
+
+// MigrationDDL is the v1 schema. Idempotent (IF NOT EXISTS).
+const MigrationDDL = `
+CREATE TABLE IF NOT EXISTS tenants (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT UNIQUE, created_at TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE IF NOT EXISTS teams (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), team_id TEXT,
+  email TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL, subject TEXT,
+  UNIQUE (tenant_id, email)
+);
+CREATE TABLE IF NOT EXISTS agents (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), team_id TEXT,
+  name TEXT NOT NULL, spiffe_id TEXT NOT NULL, owner_user_id TEXT,
+  capabilities JSONB NOT NULL DEFAULT '[]', suspended BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE IF NOT EXISTS grants (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
+  user_id TEXT NOT NULL, agent_id TEXT NOT NULL, permission_set TEXT NOT NULL,
+  permissions JSONB NOT NULL DEFAULT '[]', services JSONB NOT NULL DEFAULT '[]',
+  expires_at TIMESTAMPTZ NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE,
+  revoked_reason TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE IF NOT EXISTS connections (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
+  user_id TEXT NOT NULL, provider TEXT NOT NULL, provider_user_id TEXT NOT NULL DEFAULT '',
+  encrypted_refresh TEXT NOT NULL, key_id TEXT NOT NULL DEFAULT '',
+  scopes JSONB NOT NULL DEFAULT '[]', created_at TIMESTAMPTZ NOT NULL,
+  last_refreshed_at TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS policies (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), name TEXT NOT NULL,
+  agent_id TEXT NOT NULL DEFAULT '', allowed_tools JSONB NOT NULL DEFAULT '[]',
+  allowed_hosts JSONB NOT NULL DEFAULT '[]', denied_tools JSONB NOT NULL DEFAULT '[]',
+  high_impact_tools JSONB NOT NULL DEFAULT '[]', max_calls_per_session INT NOT NULL DEFAULT 0,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE
+);
+CREATE TABLE IF NOT EXISTS audit (
+  seq BIGSERIAL PRIMARY KEY, id TEXT NOT NULL, ts TIMESTAMPTZ NOT NULL,
+  tenant_id TEXT NOT NULL, actor TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',
+  act_chain JSONB NOT NULL DEFAULT '[]', grant_id TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL, tool TEXT NOT NULL DEFAULT '', destination TEXT NOT NULL DEFAULT '',
+  decision TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, tenant_id TEXT NOT NULL,
+  user_id TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
+  revoked BOOLEAN NOT NULL DEFAULT FALSE, call_count INT NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS leases (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+  kind TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE INDEX IF NOT EXISTS idx_teams_tenant ON teams(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_agents_tenant ON agents(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_grants_tenant ON grants(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_grants_agent ON grants(agent_id);
+CREATE INDEX IF NOT EXISTS idx_connections_tenant ON connections(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_policies_tenant ON policies(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_audit_tenant ON audit(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_tenant ON sessions(tenant_id);
+`
+
+// Migrate applies MigrationDDL statement by statement.
+func (s *PostgresStore) Migrate(ctx context.Context) error {
+	for _, stmt := range strings.Split(MigrationDDL, ";") {
+		stmt = strings.TrimSpace(stmt)
+		if stmt == "" {
+			continue
+		}
+		if err := s.q.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("postgres migrate: %w", err)
+		}
+	}
+	return nil
+}
+
+// --- row helpers ---
+
+func strVal(m map[string]any, k string) string {
+	switch v := m[k].(type) {
+	case string:
+		return v
+	case []byte:
+		return string(v)
+	case nil:
+		return ""
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+func boolVal(m map[string]any, k string) bool {
+	if b, ok := m[k].(bool); ok {
+		return b
+	}
+	return false
+}
+
+func intVal(m map[string]any, k string) int {
+	switch v := m[k].(type) {
+	case int64:
+		return int(v)
+	case int:
+		return v
+	case float64:
+		return int(v)
+	default:
+		return 0
+	}
+}
+
+func timeVal(m map[string]any, k string) time.Time {
+	switch v := m[k].(type) {
+	case time.Time:
+		return v
+	case string:
+		t, _ := time.Parse(time.RFC3339, v)
+		return t
+	default:
+		return time.Time{}
+	}
+}
+
+func strSliceVal(m map[string]any, k string) []string {
+	var out []string
+	switch v := m[k].(type) {
+	case string:
+		_ = json.Unmarshal([]byte(v), &out)
+	case []byte:
+		_ = json.Unmarshal(v, &out)
+	case []string:
+		out = v
+	}
+	return out
+}
+
+func jsonArg(v any) string {
+	b, _ := json.Marshal(v)
+	if b == nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func nullTime(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return t
+}
+
+func (s *PostgresStore) ctx() context.Context { return context.Background() }
+
+// --- tenants ---
+
+func (s *PostgresStore) PutTenant(t *Tenant) error {
+	if t == nil || t.ID == "" {
+		return errNil("tenant")
+	}
+	return s.q.Exec(s.ctx(),
+		`INSERT INTO tenants (id, name, slug, created_at) VALUES ($1,$2,$3,$4)
+		 ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, slug=EXCLUDED.slug, created_at=EXCLUDED.created_at`,
+		t.ID, t.Name, t.Slug, t.CreatedAt)
+}
+
+func (s *PostgresStore) Tenant(id string) (*Tenant, bool) {
+	row, err := s.q.QueryRow(s.ctx(), `SELECT id, name, slug, created_at FROM tenants WHERE id=$1`, id)
+	if err != nil {
+		return nil, false
+	}
+	return &Tenant{ID: strVal(row, "id"), Name: strVal(row, "name"), Slug: strVal(row, "slug"), CreatedAt: timeVal(row, "created_at")}, true
+}
+
+func (s *PostgresStore) ListTenants() []*Tenant {
+	rows, err := s.q.Query(s.ctx(), `SELECT id, name, slug, created_at FROM tenants ORDER BY id`)
+	if err != nil {
+		return nil
+	}
+	var out []*Tenant
+	for _, row := range rows {
+		out = append(out, &Tenant{ID: strVal(row, "id"), Name: strVal(row, "name"), Slug: strVal(row, "slug"), CreatedAt: timeVal(row, "created_at")})
+	}
+	return out
+}
+
+// --- teams ---
+
+func (s *PostgresStore) PutTeam(t *Team) error {
+	if t == nil || t.ID == "" {
+		return errNil("team")
+	}
+	return s.q.Exec(s.ctx(),
+		`INSERT INTO teams (id, tenant_id, name) VALUES ($1,$2,$3)
+		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, name=EXCLUDED.name`,
+		t.ID, t.TenantID, t.Name)
+}
+
+func (s *PostgresStore) Team(id string) (*Team, bool) {
+	row, err := s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, name FROM teams WHERE id=$1`, id)
+	if err != nil {
+		return nil, false
+	}
+	return &Team{ID: strVal(row, "id"), TenantID: strVal(row, "tenant_id"), Name: strVal(row, "name")}, true
+}
+
+func (s *PostgresStore) ListTeams(tenantID string) []*Team {
+	var rows []map[string]any
+	var err error
+	if tenantID == "" {
+		rows, err = s.q.Query(s.ctx(), `SELECT id, tenant_id, name FROM teams ORDER BY id`)
+	} else {
+		rows, err = s.q.Query(s.ctx(), `SELECT id, tenant_id, name FROM teams WHERE tenant_id=$1 ORDER BY id`, tenantID)
+	}
+	if err != nil {
+		return nil
+	}
+	var out []*Team
+	for _, row := range rows {
+		out = append(out, &Team{ID: strVal(row, "id"), TenantID: strVal(row, "tenant_id"), Name: strVal(row, "name")})
+	}
+	return out
+}
+
+// --- users ---
+
+func (s *PostgresStore) PutUser(u *User) error {
+	if u == nil || u.ID == "" {
+		return errNil("user")
+	}
+	return s.q.Exec(s.ctx(),
+		`INSERT INTO users (id, tenant_id, team_id, email, name, role, subject) VALUES ($1,$2,$3,$4,$5,$6,$7)
+		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, team_id=EXCLUDED.team_id, email=EXCLUDED.email, name=EXCLUDED.name, role=EXCLUDED.role, subject=EXCLUDED.subject`,
+		u.ID, u.TenantID, u.TeamID, u.Email, u.Name, string(u.Role), u.Subject)
+}
+
+func userFromRow(row map[string]any) *User {
+	return &User{ID: strVal(row, "id"), TenantID: strVal(row, "tenant_id"), TeamID: strVal(row, "team_id"),
+		Email: strVal(row, "email"), Name: strVal(row, "name"), Role: Role(strVal(row, "role")), Subject: strVal(row, "subject")}
+}
+
+func (s *PostgresStore) User(id string) (*User, bool) {
+	row, err := s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject FROM users WHERE id=$1`, id)
+	if err != nil {
+		return nil, false
+	}
+	return userFromRow(row), true
+}
+
+func (s *PostgresStore) UserByEmail(tenantID, email string) (*User, bool) {
+	var row map[string]any
+	var err error
+	if tenantID == "" {
+		row, err = s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject FROM users WHERE email=$1 ORDER BY id LIMIT 1`, email)
+	} else {
+		row, err = s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject FROM users WHERE tenant_id=$1 AND email=$2 ORDER BY id LIMIT 1`, tenantID, email)
+	}
+	if err != nil {
+		return nil, false
+	}
+	return userFromRow(row), true
+}
+
+func (s *PostgresStore) UserBySubject(tenantID, subject string) (*User, bool) {
+	if subject == "" {
+		return nil, false
+	}
+	var row map[string]any
+	var err error
+	if tenantID == "" {
+		row, err = s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject FROM users WHERE subject=$1 ORDER BY id LIMIT 1`, subject)
+	} else {
+		row, err = s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject FROM users WHERE tenant_id=$1 AND subject=$2 ORDER BY id LIMIT 1`, tenantID, subject)
+	}
+	if err != nil {
+		return nil, false
+	}
+	return userFromRow(row), true
+}
+
+func (s *PostgresStore) ListUsers(tenantID string) []*User {
+	var rows []map[string]any
+	var err error
+	if tenantID == "" {
+		rows, err = s.q.Query(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject FROM users ORDER BY id`)
+	} else {
+		rows, err = s.q.Query(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject FROM users WHERE tenant_id=$1 ORDER BY id`, tenantID)
+	}
+	if err != nil {
+		return nil
+	}
+	var out []*User
+	for _, row := range rows {
+		out = append(out, userFromRow(row))
+	}
+	return out
+}
+
+// --- agents ---
+
+func (s *PostgresStore) PutAgent(a *Agent) error {
+	if a == nil || a.ID == "" {
+		return errNil("agent")
+	}
+	return s.q.Exec(s.ctx(),
+		`INSERT INTO agents (id, tenant_id, team_id, name, spiffe_id, owner_user_id, capabilities, suspended, created_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, team_id=EXCLUDED.team_id, name=EXCLUDED.name, spiffe_id=EXCLUDED.spiffe_id, owner_user_id=EXCLUDED.owner_user_id, capabilities=EXCLUDED.capabilities, suspended=EXCLUDED.suspended, created_at=EXCLUDED.created_at`,
+		a.ID, a.TenantID, a.TeamID, a.Name, a.SPIFFEID, a.OwnerUserID, jsonArg(a.Capabilities), a.Suspended, a.CreatedAt)
+}
+
+func agentFromRow(row map[string]any) *Agent {
+	return &Agent{ID: strVal(row, "id"), TenantID: strVal(row, "tenant_id"), TeamID: strVal(row, "team_id"),
+		Name: strVal(row, "name"), SPIFFEID: strVal(row, "spiffe_id"), OwnerUserID: strVal(row, "owner_user_id"),
+		Capabilities: strSliceVal(row, "capabilities"), Suspended: boolVal(row, "suspended"), CreatedAt: timeVal(row, "created_at")}
+}
+
+func (s *PostgresStore) Agent(id string) (*Agent, bool) {
+	row, err := s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, name, spiffe_id, owner_user_id, capabilities, suspended, created_at FROM agents WHERE id=$1`, id)
+	if err != nil {
+		return nil, false
+	}
+	return agentFromRow(row), true
+}
+
+func (s *PostgresStore) ListAgents(tenantID string) []*Agent {
+	var rows []map[string]any
+	var err error
+	if tenantID == "" {
+		rows, err = s.q.Query(s.ctx(), `SELECT id, tenant_id, team_id, name, spiffe_id, owner_user_id, capabilities, suspended, created_at FROM agents ORDER BY id`)
+	} else {
+		rows, err = s.q.Query(s.ctx(), `SELECT id, tenant_id, team_id, name, spiffe_id, owner_user_id, capabilities, suspended, created_at FROM agents WHERE tenant_id=$1 ORDER BY id`, tenantID)
+	}
+	if err != nil {
+		return nil
+	}
+	var out []*Agent
+	for _, row := range rows {
+		out = append(out, agentFromRow(row))
+	}
+	return out
+}
+
+// --- grants ---
+
+func (s *PostgresStore) PutGrant(g *Grant) error {
+	if g == nil || g.ID == "" {
+		return errNil("grant")
+	}
+	return s.q.Exec(s.ctx(),
+		`INSERT INTO grants (id, tenant_id, user_id, agent_id, permission_set, permissions, services, expires_at, revoked, revoked_reason, created_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, user_id=EXCLUDED.user_id, agent_id=EXCLUDED.agent_id, permission_set=EXCLUDED.permission_set, permissions=EXCLUDED.permissions, services=EXCLUDED.services, expires_at=EXCLUDED.expires_at, revoked=EXCLUDED.revoked, revoked_reason=EXCLUDED.revoked_reason, created_at=EXCLUDED.created_at`,
+		g.ID, g.TenantID, g.UserID, g.AgentID, g.PermissionSet, jsonArg(g.Permissions), jsonArg(g.Services), g.ExpiresAt, g.Revoked, g.RevokedReason, g.CreatedAt)
+}
+
+func grantFromRow(row map[string]any) *Grant {
+	return &Grant{ID: strVal(row, "id"), TenantID: strVal(row, "tenant_id"), UserID: strVal(row, "user_id"),
+		AgentID: strVal(row, "agent_id"), PermissionSet: strVal(row, "permission_set"),
+		Permissions: strSliceVal(row, "permissions"), Services: strSliceVal(row, "services"),
+		ExpiresAt: timeVal(row, "expires_at"), Revoked: boolVal(row, "revoked"),
+		RevokedReason: strVal(row, "revoked_reason"), CreatedAt: timeVal(row, "created_at")}
+}
+
+const grantCols = `id, tenant_id, user_id, agent_id, permission_set, permissions, services, expires_at, revoked, revoked_reason, created_at`
+
+func (s *PostgresStore) Grant(id string) (*Grant, bool) {
+	row, err := s.q.QueryRow(s.ctx(), `SELECT `+grantCols+` FROM grants WHERE id=$1`, id)
+	if err != nil {
+		return nil, false
+	}
+	return grantFromRow(row), true
+}
+
+func (s *PostgresStore) ListGrants(tenantID string) []*Grant {
+	var rows []map[string]any
+	var err error
+	if tenantID == "" {
+		rows, err = s.q.Query(s.ctx(), `SELECT `+grantCols+` FROM grants ORDER BY id`)
+	} else {
+		rows, err = s.q.Query(s.ctx(), `SELECT `+grantCols+` FROM grants WHERE tenant_id=$1 ORDER BY id`, tenantID)
+	}
+	if err != nil {
+		return nil
+	}
+	var out []*Grant
+	for _, row := range rows {
+		out = append(out, grantFromRow(row))
+	}
+	return out
+}
+
+func (s *PostgresStore) GrantsByAgent(agentID string) []*Grant {
+	rows, err := s.q.Query(s.ctx(), `SELECT `+grantCols+` FROM grants WHERE agent_id=$1 ORDER BY id`, agentID)
+	if err != nil {
+		return nil
+	}
+	var out []*Grant
+	for _, row := range rows {
+		out = append(out, grantFromRow(row))
+	}
+	return out
+}
+
+// --- connections ---
+
+func (s *PostgresStore) PutConnection(c *Connection) error {
+	if c == nil || c.ID == "" {
+		return errNil("connection")
+	}
+	return s.q.Exec(s.ctx(),
+		`INSERT INTO connections (id, tenant_id, user_id, provider, provider_user_id, encrypted_refresh, key_id, scopes, created_at, last_refreshed_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, user_id=EXCLUDED.user_id, provider=EXCLUDED.provider, provider_user_id=EXCLUDED.provider_user_id, encrypted_refresh=EXCLUDED.encrypted_refresh, key_id=EXCLUDED.key_id, scopes=EXCLUDED.scopes, created_at=EXCLUDED.created_at, last_refreshed_at=EXCLUDED.last_refreshed_at`,
+		c.ID, c.TenantID, c.UserID, c.Provider, c.ProviderUserID, c.EncryptedRefresh, c.KeyID, jsonArg(c.Scopes), c.CreatedAt, nullTime(c.LastRefreshedAt))
+}
+
+func connectionFromRow(row map[string]any) *Connection {
+	return &Connection{ID: strVal(row, "id"), TenantID: strVal(row, "tenant_id"), UserID: strVal(row, "user_id"),
+		Provider: strVal(row, "provider"), ProviderUserID: strVal(row, "provider_user_id"),
+		EncryptedRefresh: strVal(row, "encrypted_refresh"), KeyID: strVal(row, "key_id"),
+		Scopes: strSliceVal(row, "scopes"), CreatedAt: timeVal(row, "created_at"), LastRefreshedAt: timeVal(row, "last_refreshed_at")}
+}
+
+const connCols = `id, tenant_id, user_id, provider, provider_user_id, encrypted_refresh, key_id, scopes, created_at, last_refreshed_at`
+
+func (s *PostgresStore) Connection(id string) (*Connection, bool) {
+	row, err := s.q.QueryRow(s.ctx(), `SELECT `+connCols+` FROM connections WHERE id=$1`, id)
+	if err != nil {
+		return nil, false
+	}
+	return connectionFromRow(row), true
+}
+
+func (s *PostgresStore) ListConnections(tenantID string) []*Connection {
+	var rows []map[string]any
+	var err error
+	if tenantID == "" {
+		rows, err = s.q.Query(s.ctx(), `SELECT `+connCols+` FROM connections ORDER BY id`)
+	} else {
+		rows, err = s.q.Query(s.ctx(), `SELECT `+connCols+` FROM connections WHERE tenant_id=$1 ORDER BY id`, tenantID)
+	}
+	if err != nil {
+		return nil
+	}
+	var out []*Connection
+	for _, row := range rows {
+		out = append(out, connectionFromRow(row))
+	}
+	return out
+}
+
+// --- policies ---
+
+func (s *PostgresStore) PutPolicy(p *Policy) error {
+	if p == nil || p.ID == "" {
+		return errNil("policy")
+	}
+	return s.q.Exec(s.ctx(),
+		`INSERT INTO policies (id, tenant_id, name, agent_id, allowed_tools, allowed_hosts, denied_tools, high_impact_tools, max_calls_per_session, enabled)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, name=EXCLUDED.name, agent_id=EXCLUDED.agent_id, allowed_tools=EXCLUDED.allowed_tools, allowed_hosts=EXCLUDED.allowed_hosts, denied_tools=EXCLUDED.denied_tools, high_impact_tools=EXCLUDED.high_impact_tools, max_calls_per_session=EXCLUDED.max_calls_per_session, enabled=EXCLUDED.enabled`,
+		p.ID, p.TenantID, p.Name, p.AgentID, jsonArg(p.AllowedTools), jsonArg(p.AllowedHosts), jsonArg(p.DeniedTools), jsonArg(p.HighImpactTools), p.MaxCallsPerSession, p.Enabled)
+}
+
+func policyFromRow(row map[string]any) *Policy {
+	return &Policy{ID: strVal(row, "id"), TenantID: strVal(row, "tenant_id"), Name: strVal(row, "name"),
+		AgentID: strVal(row, "agent_id"), AllowedTools: strSliceVal(row, "allowed_tools"),
+		AllowedHosts: strSliceVal(row, "allowed_hosts"), DeniedTools: strSliceVal(row, "denied_tools"),
+		HighImpactTools: strSliceVal(row, "high_impact_tools"), MaxCallsPerSession: intVal(row, "max_calls_per_session"),
+		Enabled: boolVal(row, "enabled")}
+}
+
+const policyCols = `id, tenant_id, name, agent_id, allowed_tools, allowed_hosts, denied_tools, high_impact_tools, max_calls_per_session, enabled`
+
+func (s *PostgresStore) Policy(id string) (*Policy, bool) {
+	row, err := s.q.QueryRow(s.ctx(), `SELECT `+policyCols+` FROM policies WHERE id=$1`, id)
+	if err != nil {
+		return nil, false
+	}
+	return policyFromRow(row), true
+}
+
+func (s *PostgresStore) ListPolicies(tenantID string) []*Policy {
+	var rows []map[string]any
+	var err error
+	if tenantID == "" {
+		rows, err = s.q.Query(s.ctx(), `SELECT `+policyCols+` FROM policies ORDER BY id`)
+	} else {
+		rows, err = s.q.Query(s.ctx(), `SELECT `+policyCols+` FROM policies WHERE tenant_id=$1 ORDER BY id`, tenantID)
+	}
+	if err != nil {
+		return nil
+	}
+	var out []*Policy
+	for _, row := range rows {
+		out = append(out, policyFromRow(row))
+	}
+	return out
+}
+
+// --- sessions ---
+
+func (s *PostgresStore) PutSession(sess *Session) error {
+	if sess == nil || sess.ID == "" {
+		return errNil("session")
+	}
+	return s.q.Exec(s.ctx(),
+		`INSERT INTO sessions (id, agent_id, tenant_id, user_id, created_at, expires_at, revoked, call_count)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		 ON CONFLICT (id) DO UPDATE SET agent_id=EXCLUDED.agent_id, tenant_id=EXCLUDED.tenant_id, user_id=EXCLUDED.user_id, created_at=EXCLUDED.created_at, expires_at=EXCLUDED.expires_at, revoked=EXCLUDED.revoked, call_count=EXCLUDED.call_count`,
+		sess.ID, sess.AgentID, sess.TenantID, sess.UserID, sess.CreatedAt, sess.ExpiresAt, sess.Revoked, sess.CallCount)
+}
+
+func (s *PostgresStore) Session(id string) (*Session, bool) {
+	row, err := s.q.QueryRow(s.ctx(), `SELECT id, agent_id, tenant_id, user_id, created_at, expires_at, revoked, call_count FROM sessions WHERE id=$1`, id)
+	if err != nil {
+		return nil, false
+	}
+	return &Session{ID: strVal(row, "id"), AgentID: strVal(row, "agent_id"), TenantID: strVal(row, "tenant_id"),
+		UserID: strVal(row, "user_id"), CreatedAt: timeVal(row, "created_at"), ExpiresAt: timeVal(row, "expires_at"),
+		Revoked: boolVal(row, "revoked"), CallCount: intVal(row, "call_count")}, true
+}
+
+// --- leases (value is never persisted, matching the in-memory store) ---
+
+func (s *PostgresStore) PutLease(l *Lease) error {
+	if l == nil || l.ID == "" {
+		return errNil("lease")
+	}
+	return s.q.Exec(s.ctx(),
+		`INSERT INTO leases (id, tenant_id, agent_id, kind, expires_at, revoked) VALUES ($1,$2,$3,$4,$5,$6)
+		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, agent_id=EXCLUDED.agent_id, kind=EXCLUDED.kind, expires_at=EXCLUDED.expires_at, revoked=EXCLUDED.revoked`,
+		l.ID, l.TenantID, l.AgentID, l.Kind, l.ExpiresAt, l.Revoked)
+}
+
+func (s *PostgresStore) Lease(id string) (*Lease, bool) {
+	row, err := s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, agent_id, kind, expires_at, revoked FROM leases WHERE id=$1`, id)
+	if err != nil {
+		return nil, false
+	}
+	return &Lease{ID: strVal(row, "id"), TenantID: strVal(row, "tenant_id"), AgentID: strVal(row, "agent_id"),
+		Kind: strVal(row, "kind"), ExpiresAt: timeVal(row, "expires_at"), Revoked: boolVal(row, "revoked")}, true
+}
+
+// --- audit ---
+
+func (s *PostgresStore) AuditAppend(e *AuditEvent) {
+	if e == nil {
+		return
+	}
+	// Audit must never lose an event silently in server mode; if the
+	// insert fails there is no in-memory fallback — surface it via the
+	// returned error path in AuditAppendErr. This method keeps the
+	// Store signature (no error) for the in-memory parity; callers
+	// that need the error use AuditAppendErr.
+	_ = s.AuditAppendErr(e)
+}
+
+func (s *PostgresStore) AuditAppendErr(e *AuditEvent) error {
+	if e == nil {
+		return errors.New("audit event must not be nil")
+	}
+	return s.q.Exec(s.ctx(),
+		`INSERT INTO audit (id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+		e.ID, e.Timestamp, e.TenantID, e.Actor, e.Subject, jsonArg(e.ActChain), e.GrantID, e.Action, e.Tool, e.Destination, e.Decision, e.Detail)
+}
+
+func (s *PostgresStore) AuditList(tenantID string, limit int) []*AuditEvent {
+	if limit <= 0 {
+		limit = 100
+	}
+	var rows []map[string]any
+	var err error
+	if tenantID == "" {
+		rows, err = s.q.Query(s.ctx(), `SELECT id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail FROM audit ORDER BY seq DESC LIMIT $1`, limit)
+	} else {
+		rows, err = s.q.Query(s.ctx(), `SELECT id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail FROM audit WHERE tenant_id=$1 ORDER BY seq DESC LIMIT $2`, tenantID, limit)
+	}
+	if err != nil {
+		return nil
+	}
+	var out []*AuditEvent
+	for _, row := range rows {
+		out = append(out, &AuditEvent{ID: strVal(row, "id"), Timestamp: timeVal(row, "ts"), TenantID: strVal(row, "tenant_id"),
+			Actor: strVal(row, "actor"), Subject: strVal(row, "subject"), ActChain: strSliceVal(row, "act_chain"),
+			GrantID: strVal(row, "grant_id"), Action: strVal(row, "action"), Tool: strVal(row, "tool"),
+			Destination: strVal(row, "destination"), Decision: strVal(row, "decision"), Detail: strVal(row, "detail")})
+	}
+	return out
+}
+
+// Save is a no-op: Postgres writes are immediate (each Put is an
+// upsert). Load is a no-op: reads are live.
+func (s *PostgresStore) Save() error { return nil }
+func (s *PostgresStore) Load() error { return nil }
+
+// Ensure deterministic ordering helper used by tests.
+var _ = sort.Strings

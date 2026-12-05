@@ -277,7 +277,7 @@ func (s *SessionManager) SetCookie(w http.ResponseWriter, userID string) {
 }
 
 // CurrentUser resolves the session cookie to a user, or nil.
-func (s *SessionManager) CurrentUser(r *http.Request, db *store.DB) *store.User {
+func (s *SessionManager) CurrentUser(r *http.Request, db store.Store) *store.User {
 	c, err := r.Cookie("aip_session")
 	if err != nil {
 		return nil
@@ -286,7 +286,8 @@ func (s *SessionManager) CurrentUser(r *http.Request, db *store.DB) *store.User 
 	if !ok {
 		return nil
 	}
-	return db.Users[uid]
+	u, _ := db.User(uid)
+	return u
 }
 
 // RequireRole checks the caller's role is in the allowed set.

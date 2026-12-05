@@ -9,10 +9,15 @@
 // Env: AIP_ADDR, AIP_DATA_DIR, AIP_MASTER_KEY (hex 32B), AIP_DEV_LOGIN,
 // AIP_SESSION_SECRET, AIP_GATEWAY_KEY, AIP_TEAM_SERVER (local audit sync),
 // AIP_OIDC_ISSUER / AIP_OIDC_CLIENT_ID / AIP_OIDC_CLIENT_SECRET,
-// NORTHFLANK_API_URL, NORTHFLANK_EGRESS_PROXY_URL, NORTHFLANK_API_TOKEN.
+// NORTHFLANK_API_URL, NORTHFLANK_EGRESS_PROXY_URL, NORTHFLANK_API_TOKEN,
+// DATABASE_URL (Postgres store; empty = file store), AIP_PDP
+// (builtin|opa|cedar), AIP_OPA_URL, AIP_CEDAR_POLICIES (file),
+// AIP_ATTESTOR (local|spire), SPIRE_AGENT_SOCKET,
+// E2B_API_KEY, DAYTONA_API_KEY, DAYTONA_OUTBOUND_PROXY_URL.
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -23,9 +28,11 @@ import (
 
 	"github.com/tohyongcheng/agentic-identity-platform/internal/adapters"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/api"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/attest"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/localkeychain"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/vault"
@@ -94,17 +101,34 @@ func main() {
 		keychainStatus = "n/a (server mode — use KMS/HSM, see docs)"
 	}
 
-	db := store.New(filepath.Join(*dataDir, "state.json"))
-	if err := db.Load(); err != nil {
-		log.Fatal(err)
+	// Store selection (v0.2): DATABASE_URL set => Postgres (server
+	// mode, durable); otherwise the in-memory + JSON file DB
+	// (default, local/laptop mode). Both implement store.Store.
+	var db store.Store
+	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+		pg, err := store.OpenPostgres(context.Background(), dsn)
+		if err != nil {
+			log.Fatalf("postgres store: %v", err)
+		}
+		db = pg
+		log.Printf("store: postgres (DATABASE_URL set)")
+	} else {
+		fileDB := store.New(filepath.Join(*dataDir, "state.json"))
+		if err := fileDB.Load(); err != nil {
+			log.Fatal(err)
+		}
+		db = fileDB
 	}
-	seed(db)
+	if err := seed(db); err != nil {
+		log.Fatalf("seed: %v", err)
+	}
 	// Encrypt the seeded demo connection's refresh token with the real vault,
 	// so the demo exchange exercises the full decrypt path.
-	if c, ok := db.Connections["con_demo"]; ok && c.EncryptedRefresh == "" {
+	if c, ok := db.Connection("con_demo"); ok && c.EncryptedRefresh == "" {
 		if enc, err := vlt.EncryptRefresh(c.TenantID, "demo-refresh-token"); err == nil {
 			c.EncryptedRefresh = enc
 			c.KeyID = vlt.KeyID()
+			_ = db.PutConnection(c)
 		}
 	}
 	_ = db.Save()
@@ -113,13 +137,7 @@ func main() {
 		DB: db, Vault: vlt,
 		Providers: map[string]broker.Provider{"demo": broker.DemoProvider{}},
 		Policies: func(tenantID string) []*store.Policy {
-			var out []*store.Policy
-			for _, p := range db.Policies {
-				if p.TenantID == tenantID {
-					out = append(out, p)
-				}
-			}
-			return out
+			return db.ListPolicies(tenantID)
 		},
 	}
 
@@ -163,12 +181,55 @@ func main() {
 		}
 	}
 
+	// PDP selection (v0.2): builtin (default), opa, or cedar.
+	// A misconfigured PDP is fatal — fail closed, never silently
+	// fall back to a different engine.
+	var pdp policy.PDP
+	{
+		var cedarPolicies []byte
+		if path := os.Getenv("AIP_CEDAR_POLICIES"); path != "" {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				log.Fatalf("cedar policies: %v", err)
+			}
+			cedarPolicies = b
+		}
+		var err error
+		pdp, err = policy.PDPFor(env("AIP_PDP", "builtin"), os.Getenv("AIP_OPA_URL"), cedarPolicies)
+		if err != nil {
+			log.Fatalf("pdp: %v", err)
+		}
+		log.Printf("pdp: %s", pdp.Name())
+	}
+	br.PDP = pdp
+
+	// Attestor selection (v0.2): "" = none (v0.1 behaviour),
+	// "local" = dev attestor (labelled, not real attestation),
+	// "spire" = SPIRE Workload API stub (see docs/attestation.md).
+	var attestor attest.Attestor
+	switch env("AIP_ATTESTOR", "") {
+	case "":
+		// No attestation enforcement.
+	case "local":
+		attestor = attest.LocalAttestor{}
+	case "spire":
+		attestor = attest.NewSpireAttestorFromEnv()
+	default:
+		log.Fatalf("unknown attestor %q (local|spire)", env("AIP_ATTESTOR", ""))
+	}
+	if attestor != nil {
+		br.Attestor = attestor
+		log.Printf("attestor: %s", attestor.Name())
+	}
+
 	srv := &api.Server{
-		DB: db, Vault: vlt, Broker: br,
+		DB: db, Vault: vlt, Broker: br, PDP: pdp, Attestor: attestor,
 		Sessions: auth.NewSessionManager(os.Getenv("AIP_SESSION_SECRET")),
 		Adapters: adapters.NewRegistry(
 			adapters.NewLocalAdapter(filepath.Join(*dataDir, "sandboxes")),
 			adapters.NewNorthflankFromEnv(),
+			adapters.NewE2BFromEnv(),
+			adapters.NewDaytonaFromEnv(),
 		),
 		Providers:       providers,
 		DevLoginEnabled: env("AIP_DEV_LOGIN", "true") == "true",
@@ -208,7 +269,7 @@ func main() {
 		}
 	}()
 
-	log.Printf("agentic-identity-platform v0.1.0 mode=%s addr=%s data=%s keychain=%s", *mode, *addr, *dataDir, keychainStatus)
+	log.Printf("agentic-identity-platform v0.2.0 mode=%s addr=%s data=%s keychain=%s", *mode, *addr, *dataDir, keychainStatus)
 	if *mode == "local" {
 		log.Printf("LOCAL MODE: bound to localhost only. Laptop is a trusted device, not a sandbox host — see docs/laptop.md")
 	}
@@ -217,33 +278,49 @@ func main() {
 
 // seed creates the demo tenant/team/users/agent/grant/policy/connection
 // on first run only. Demo data is clearly labelled and deletable.
-func seed(db *store.DB) {
-	if len(db.Tenants) > 0 {
-		return
+func seed(db store.Store) error {
+	if len(db.ListTenants()) > 0 {
+		return nil
 	}
 	now := time.Now()
 	tnt := &store.Tenant{ID: "tnt_demo", Name: "Acme (demo)", Slug: "acme", CreatedAt: now}
-	db.Tenants[tnt.ID] = tnt
+	if err := db.PutTenant(tnt); err != nil {
+		return err
+	}
 	team := &store.Team{ID: "team_demo", TenantID: tnt.ID, Name: "Platform"}
-	db.Teams[team.ID] = team
+	if err := db.PutTeam(team); err != nil {
+		return err
+	}
 	admin := &store.User{ID: "usr_admin", TenantID: tnt.ID, TeamID: team.ID, Email: "admin@acme.example", Name: "Demo Admin", Role: store.RoleTenantAdmin}
 	user := &store.User{ID: "usr_user", TenantID: tnt.ID, TeamID: team.ID, Email: "user@acme.example", Name: "Demo User", Role: store.RoleUser}
-	db.Users[admin.ID] = admin
-	db.Users[user.ID] = user
+	if err := db.PutUser(admin); err != nil {
+		return err
+	}
+	if err := db.PutUser(user); err != nil {
+		return err
+	}
 	agent := &store.Agent{ID: "agt_demo", TenantID: tnt.ID, TeamID: team.ID, Name: "code-reviewer",
 		SPIFFEID: "spiffe://acme.example/agents/code-reviewer", OwnerUserID: user.ID,
 		Capabilities: []string{"repo:read"}, CreatedAt: now}
-	db.Agents[agent.ID] = agent
+	if err := db.PutAgent(agent); err != nil {
+		return err
+	}
 	// Demo connection: provider "demo", refresh token is a placeholder.
 	// The vault encrypts it; the demo provider ignores it and mints demo_at_*.
-	db.Connections["con_demo"] = &store.Connection{ID: "con_demo", TenantID: tnt.ID, UserID: user.ID,
-		Provider: "demo", Scopes: []string{"repo:read"}, CreatedAt: now}
-	db.Grants["grt_demo"] = &store.Grant{ID: "grt_demo", TenantID: tnt.ID, UserID: user.ID, AgentID: agent.ID,
+	if err := db.PutConnection(&store.Connection{ID: "con_demo", TenantID: tnt.ID, UserID: user.ID,
+		Provider: "demo", Scopes: []string{"repo:read"}, CreatedAt: now}); err != nil {
+		return err
+	}
+	if err := db.PutGrant(&store.Grant{ID: "grt_demo", TenantID: tnt.ID, UserID: user.ID, AgentID: agent.ID,
 		PermissionSet: "Read GitHub issues", Permissions: []string{"repo:read"},
-		Services: []string{"api.github.com"}, ExpiresAt: now.AddDate(0, 0, 90), CreatedAt: now}
-	db.Policies["pol_demo"] = &store.Policy{ID: "pol_demo", TenantID: tnt.ID, Name: "demo-policy",
+		Services: []string{"api.github.com"}, ExpiresAt: now.AddDate(0, 0, 90), CreatedAt: now}); err != nil {
+		return err
+	}
+	if err := db.PutPolicy(&store.Policy{ID: "pol_demo", TenantID: tnt.ID, Name: "demo-policy",
 		AllowedTools: []string{"http.fetch"}, AllowedHosts: []string{"api.github.com", "httpbin.org"},
 		HighImpactTools:    []string{"email.send", "money.spend", "repo.delete"},
-		MaxCallsPerSession: 100, Enabled: true}
-	db.Sessions["ses_demo"] = &store.Session{ID: "ses_demo", AgentID: agent.ID, TenantID: tnt.ID, UserID: user.ID, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+		MaxCallsPerSession: 100, Enabled: true}); err != nil {
+		return err
+	}
+	return db.PutSession(&store.Session{ID: "ses_demo", AgentID: agent.ID, TenantID: tnt.ID, UserID: user.ID, CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
 }

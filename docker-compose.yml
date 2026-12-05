@@ -1,8 +1,8 @@
 # Self-hosted deployment. Works on a developer laptop without Kubernetes:
 #   docker compose up --build
 # Then open http://localhost:8080/ui and dev-login as admin@acme.example.
-# Postgres is included for the v0.2 store migration; v0.1 uses the local
-# file store (see docs/roadmap.md) and does not require it.
+# Postgres is the v0.2 server-mode store (DATABASE_URL set); without it
+# the server uses the local file store (see docs/postgres.md).
 services:
   api:
     build: .
@@ -18,6 +18,14 @@ services:
       AIP_OIDC_ISSUER: ${AIP_OIDC_ISSUER:-}
       AIP_OIDC_CLIENT_ID: ${AIP_OIDC_CLIENT_ID:-}
       AIP_OIDC_CLIENT_SECRET: ${AIP_OIDC_CLIENT_SECRET:-}
+      # Postgres store (v0.2): set to use Postgres instead of the file store.
+      # Example: postgres://aip:aip-password@postgres:5432/aip
+      DATABASE_URL: ${DATABASE_URL:-}
+      # PDP: builtin (default) | opa | cedar — see docs/pdp.md
+      AIP_PDP: ${AIP_PDP:-builtin}
+      AIP_OPA_URL: ${AIP_OPA_URL:-}
+      # Attestor: "" (none) | local (dev) | spire — see docs/attestation.md
+      AIP_ATTESTOR: ${AIP_ATTESTOR:-}
       NORTHFLANK_API_URL: ${NORTHFLANK_API_URL:-}
       NORTHFLANK_EGRESS_PROXY_URL: ${NORTHFLANK_EGRESS_PROXY_URL:-}
     volumes:

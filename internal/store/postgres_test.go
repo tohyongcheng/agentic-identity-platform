@@ -1,0 +1,222 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestPostgresMigrate verifies the migration emits CREATE TABLE for
+// every entity and CREATE INDEX for tenant lookups.
+func TestPostgresMigrate(t *testing.T) {
+	fq := NewFakeQuerier()
+	s := NewPostgresStoreWithQuerier(fq)
+	if err := s.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(fq.ExecLog, "\n")
+	for _, table := range []string{"tenants", "teams", "users", "agents", "grants", "connections", "policies", "audit", "sessions", "leases"} {
+		if !strings.Contains(strings.ToLower(joined), "create table if not exists "+table) {
+			t.Fatalf("migration must create table %s", table)
+		}
+	}
+	if !strings.Contains(joined, "idx_grants_tenant") || !strings.Contains(joined, "idx_audit_tenant") {
+		t.Fatal("migration must create tenant indexes")
+	}
+}
+
+// conformance runs the Store contract against any Store implementation.
+func runStoreConformance(t *testing.T, s Store) {
+	t.Helper()
+	now := time.Now().Truncate(time.Second)
+	if err := s.PutTenant(&Tenant{ID: "tnt-a", Name: "A", Slug: "a", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutTenant(&Tenant{ID: "tnt-b", Name: "B", Slug: "b", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ListTenants(); len(got) != 2 || got[0].ID != "tnt-a" {
+		t.Fatalf("ListTenants must return 2 sorted, got %+v", got)
+	}
+	if _, ok := s.Tenant("missing"); ok {
+		t.Fatal("missing tenant must not be found")
+	}
+	if err := s.PutTenant(nil); err == nil {
+		t.Fatal("PutTenant(nil) must error")
+	}
+
+	if err := s.PutUser(&User{ID: "u1", TenantID: "tnt-a", Email: "a@example.com", Name: "A", Role: RoleUser, Subject: "sub-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if u, ok := s.UserByEmail("tnt-a", "a@example.com"); !ok || u.ID != "u1" {
+		t.Fatal("UserByEmail must find the user in its tenant")
+	}
+	if _, ok := s.UserByEmail("tnt-b", "a@example.com"); ok {
+		t.Fatal("UserByEmail must not leak across tenants")
+	}
+	if u, ok := s.UserBySubject("tnt-a", "sub-1"); !ok || u.ID != "u1" {
+		t.Fatal("UserBySubject must find the user")
+	}
+	if _, ok := s.UserBySubject("tnt-a", ""); ok {
+		t.Fatal("empty subject must not match")
+	}
+
+	if err := s.PutAgent(&Agent{ID: "agt", TenantID: "tnt-a", Name: "reviewer", SPIFFEID: "spiffe://a.example/agents/r", Capabilities: []string{"repo:read"}, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutGrant(&Grant{ID: "grt", TenantID: "tnt-a", UserID: "u1", AgentID: "agt", PermissionSet: "Read", Permissions: []string{"repo:read"}, Services: []string{"api.github.com"}, ExpiresAt: now.Add(time.Hour), CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if g, ok := s.Grant("grt"); !ok || !g.Live(now) {
+		t.Fatal("grant must be live after put")
+	}
+	// Upsert: revoke via PutGrant must be visible on the next read.
+	g, _ := s.Grant("grt")
+	g.Revoked = true
+	g.RevokedReason = "test"
+	if err := s.PutGrant(g); err != nil {
+		t.Fatal(err)
+	}
+	if g2, _ := s.Grant("grt"); !g2.Revoked || g2.RevokedReason != "test" {
+		t.Fatal("grant revoke must persist through PutGrant")
+	}
+	if got := s.GrantsByAgent("agt"); len(got) != 1 {
+		t.Fatalf("GrantsByAgent must return 1, got %d", len(got))
+	}
+	if got := s.ListGrants("tnt-b"); len(got) != 0 {
+		t.Fatal("ListGrants must not leak across tenants")
+	}
+
+	if err := s.PutConnection(&Connection{ID: "con", TenantID: "tnt-a", UserID: "u1", Provider: "demo", EncryptedRefresh: "ciphertext", Scopes: []string{"repo:read"}, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if c, ok := s.Connection("con"); !ok || c.EncryptedRefresh != "ciphertext" {
+		t.Fatal("connection must round-trip")
+	}
+
+	if err := s.PutPolicy(&Policy{ID: "pol", TenantID: "tnt-a", Name: "p", AllowedTools: []string{"http.fetch"}, AllowedHosts: []string{"api.github.com"}, MaxCallsPerSession: 10, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := s.Policy("pol"); !ok || len(p.AllowedTools) != 1 || p.AllowedTools[0] != "http.fetch" {
+		t.Fatal("policy JSON list must round-trip")
+	}
+
+	// Sessions: call-count mutation must persist via PutSession.
+	if err := s.PutSession(&Session{ID: "ses", AgentID: "agt", TenantID: "tnt-a", UserID: "u1", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	sess, _ := s.Session("ses")
+	sess.CallCount = 3
+	if err := s.PutSession(sess); err != nil {
+		t.Fatal(err)
+	}
+	if sess2, _ := s.Session("ses"); sess2.CallCount != 3 {
+		t.Fatal("session call count must persist")
+	}
+
+	// Leases: value is never persisted.
+	if err := s.PutLease(&Lease{ID: "lease-1", TenantID: "tnt-a", AgentID: "agt", Kind: "db", Value: "SECRET-VALUE", ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if l, ok := s.Lease("lease-1"); !ok || l.Value != "" {
+		t.Fatalf("lease value must not be persisted, got %q", l.Value)
+	}
+
+	// Audit: tenant isolation, newest-first, limit.
+	s.AuditAppend(&AuditEvent{ID: "e1", Timestamp: now, TenantID: "tnt-a", Actor: "a", Action: "exchange", Decision: "allow"})
+	s.AuditAppend(&AuditEvent{ID: "e2", Timestamp: now, TenantID: "tnt-b", Actor: "a", Action: "exchange", Decision: "allow"})
+	s.AuditAppend(&AuditEvent{ID: "e3", Timestamp: now, TenantID: "tnt-a", Actor: "a", Action: "revoke", Decision: "allow"})
+	got := s.AuditList("tnt-a", 10)
+	if len(got) != 2 || got[0].ID != "e3" {
+		t.Fatalf("audit must be tenant-isolated and newest-first, got %+v", got)
+	}
+	if len(s.AuditList("tnt-a", 1)) != 1 {
+		t.Fatal("audit limit must be respected")
+	}
+}
+
+func TestPostgresStoreConformance(t *testing.T) {
+	fq := NewFakeQuerier()
+	s := NewPostgresStoreWithQuerier(fq)
+	if err := s.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	runStoreConformance(t, s)
+}
+
+// TestPostgresStoreConformanceInMemory runs the same contract against
+// the in-memory DB, proving both backends honour the same Store.
+func TestPostgresStoreConformanceInMemory(t *testing.T) {
+	runStoreConformance(t, New(""))
+}
+
+// TestPostgresTenantScopingSQL checks the SQL actually binds the
+// tenant as a WHERE parameter (not string interpolation, not omitted).
+func TestPostgresTenantScopingSQL(t *testing.T) {
+	fq := NewFakeQuerier()
+	s := NewPostgresStoreWithQuerier(fq)
+	_ = s.ListGrants("tnt-a")
+	found := false
+	for _, q := range fq.QueryLog {
+		if strings.Contains(q, "FROM grants") && strings.Contains(q, "tenant_id=$1") && strings.Contains(q, "tnt-a") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("ListGrants must bind tenant_id=$1, queries: %v", fq.QueryLog)
+	}
+	_, _ = s.UserByEmail("tnt-a", "a@example.com")
+	found = false
+	for _, q := range fq.QueryLog {
+		if strings.Contains(q, "FROM users") && strings.Contains(q, "tenant_id=$1") && strings.Contains(q, "a@example.com") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("UserByEmail must bind tenant_id and email, queries: %v", fq.QueryLog)
+	}
+	// Upserts must use ON CONFLICT, never plain INSERT (no duplicate-key crash on re-put).
+	fq2 := NewFakeQuerier()
+	s2 := NewPostgresStoreWithQuerier(fq2)
+	_ = s2.PutGrant(&Grant{ID: "g", TenantID: "t", ExpiresAt: time.Now().Add(time.Hour)})
+	_ = s2.PutGrant(&Grant{ID: "g", TenantID: "t", ExpiresAt: time.Now().Add(time.Hour)})
+	if len(fq2.ExecLog) != 2 {
+		t.Fatalf("expected 2 upserts, got %v", fq2.ExecLog)
+	}
+	for _, q := range fq2.ExecLog {
+		if !strings.Contains(strings.ToUpper(q), "ON CONFLICT") {
+			t.Fatalf("grant write must be an upsert: %s", q)
+		}
+	}
+}
+
+// TestPostgresErrorPropagation: a failing backend surfaces the error
+// instead of silently dropping the write.
+func TestPostgresErrorPropagation(t *testing.T) {
+	fq := NewFakeQuerier()
+	fq.FailNext = errors.New("connection refused")
+	s := NewPostgresStoreWithQuerier(fq)
+	if err := s.PutTenant(&Tenant{ID: "t", Name: "x"}); err == nil {
+		t.Fatal("failing backend must return an error on Put")
+	}
+}
+
+// TestPostgresLiveConformance runs the same contract against a real
+// Postgres when DATABASE_URL is set. It is SKIPPED in this VM (no
+// Postgres available) — do not claim live Postgres testing unless
+// this test has actually run green.
+func TestPostgresLiveConformance(t *testing.T) {
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		t.Skip("no DATABASE_URL — live Postgres conformance not run; see docs/deployment.md")
+	}
+	ctx := context.Background()
+	s, err := OpenPostgres(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open postgres: %v", err)
+	}
+	runStoreConformance(t, s)
+}

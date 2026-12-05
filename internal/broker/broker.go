@@ -4,6 +4,7 @@
 package broker
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tohyongcheng/agentic-identity-platform/internal/attest"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
@@ -40,7 +42,7 @@ func (DemoProvider) Mint(_ string, _ []string, audience string) (string, int, er
 }
 
 type Broker struct {
-	DB        *store.DB
+	DB        store.Store
 	Vault     *vault.Vault
 	Providers map[string]Provider
 	Policies  func(tenantID string) []*store.Policy
@@ -49,6 +51,15 @@ type Broker struct {
 	// source backends only). The broker is the only reader: agents
 	// never receive a SecretProvider and never call ReadSecret.
 	Secrets *secrets.Registry
+	// Attestor, when set, attests the agent workload before any
+	// exchange: the attested SPIFFE ID must match the agent's
+	// registered SPIFFE ID, otherwise the exchange is denied and
+	// audited. Nil (default) means no attestation enforcement —
+	// the v0.1 behaviour, documented in docs/attestation.md.
+	Attestor attest.Attestor
+	// PDP is the policy decision point for per-call decisions.
+	// Nil means the built-in engine (policy.BuiltinPDP).
+	PDP policy.PDP
 }
 
 // ReadSecret reads a named secret for a tenant via the default secret
@@ -67,6 +78,13 @@ func (b *Broker) ReadSecret(tenantID, name string) (string, error) {
 		return "", err
 	}
 	return s.Value, nil
+}
+
+func (b *Broker) pdp() policy.PDP {
+	if b.PDP != nil {
+		return b.PDP
+	}
+	return policy.BuiltinPDP{}
 }
 
 func (b *Broker) now() time.Time {
@@ -111,7 +129,7 @@ var (
 // in production use — the gateway is the caller here).
 func (b *Broker) Exchange(req ExchangeRequest) (*ExchangeResult, error) {
 	now := b.now()
-	grant, ok := b.DB.Grants[req.GrantID]
+	grant, ok := b.DB.Grant(req.GrantID)
 	if !ok {
 		return nil, ErrGrantNotFound
 	}
@@ -126,12 +144,25 @@ func (b *Broker) Exchange(req ExchangeRequest) (*ExchangeResult, error) {
 	if len(req.ActChain) > 3 {
 		return nil, errors.New("delegation depth exceeds maximum (3)")
 	}
-	agent, ok := b.DB.Agents[grant.AgentID]
+	agent, ok := b.DB.Agent(grant.AgentID)
 	if !ok || agent.Suspended {
 		return nil, ErrAgentSuspended
 	}
+	// Attestation enforcement (v0.2): if an attestor is configured,
+	// the workload must prove it is the registered SPIFFE identity.
+	if b.Attestor != nil {
+		at, err := b.Attestor.Attest(context.Background(), attest.AttestRequest{SPIFFEID: agent.SPIFFEID})
+		if err != nil {
+			b.audit(grant, req, "exchange", "deny", "attestation failed: "+err.Error())
+			return nil, fmt.Errorf("attestation failed: %w", err)
+		}
+		if at.SPIFFEID != agent.SPIFFEID {
+			b.audit(grant, req, "exchange", "deny", "attestation SPIFFE ID mismatch")
+			return nil, errors.New("attestation SPIFFE ID mismatch")
+		}
+	}
 	// A revoked session can no longer exchange, even if the grant lives.
-	sess := b.DB.Sessions[req.SessionID]
+	sess, _ := b.DB.Session(req.SessionID)
 	if sess != nil && sess.Revoked {
 		b.audit(grant, req, "exchange", "deny", "session_revoked")
 		return nil, errors.New("session_revoked")
@@ -160,7 +191,7 @@ func (b *Broker) Exchange(req ExchangeRequest) (*ExchangeResult, error) {
 	if tool == "" {
 		tool = "http.fetch"
 	}
-	dec := policy.Evaluate(b.Policies(grant.TenantID), policy.Request{
+	dec := b.pdp().Evaluate(b.Policies(grant.TenantID), policy.Request{
 		AgentID: grant.AgentID, SessionID: req.SessionID, TenantID: grant.TenantID,
 		GrantID: grant.ID, Tool: tool, Destination: req.Audience, CallCount: callCount,
 	})
@@ -173,7 +204,7 @@ func (b *Broker) Exchange(req ExchangeRequest) (*ExchangeResult, error) {
 	// Real providers: look up the connection by provider name derived from audience.
 	providerName := "demo"
 	var conn *store.Connection
-	for _, c := range b.DB.Connections {
+	for _, c := range b.DB.ListConnections(grant.TenantID) {
 		if c.UserID == grant.UserID && c.TenantID == grant.TenantID {
 			conn = c
 			providerName = c.Provider
@@ -199,6 +230,7 @@ func (b *Broker) Exchange(req ExchangeRequest) (*ExchangeResult, error) {
 	}
 	if sess != nil {
 		sess.CallCount++
+		_ = b.DB.PutSession(sess)
 	}
 	b.audit(grant, req, "exchange", "allow", "provider="+providerName+" audience="+req.Audience)
 	return &ExchangeResult{
@@ -220,14 +252,16 @@ func (b *Broker) MintLease(tenantID, agentID, kind string, ttl time.Duration) (*
 		Value:     kind + "_" + hex.EncodeToString(raw),
 		ExpiresAt: b.now().Add(ttl),
 	}
-	b.DB.Leases[l.ID] = l
+	if err := b.DB.PutLease(l); err != nil {
+		return nil, err
+	}
 	b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", b.now().UnixNano()), Timestamp: b.now(), TenantID: tenantID, Actor: agentID, Action: "mint", Decision: "allow", Detail: "machine lease kind=" + kind})
 	return l, nil
 }
 
 func (b *Broker) audit(g *store.Grant, req ExchangeRequest, action, decision, detail string) {
 	agent := ""
-	if a, ok := b.DB.Agents[g.AgentID]; ok {
+	if a, ok := b.DB.Agent(g.AgentID); ok {
 		agent = a.SPIFFEID
 	}
 	b.DB.AuditAppend(&store.AuditEvent{
@@ -243,35 +277,50 @@ func (b *Broker) Revoke(kind, id, reason string) (int, error) {
 	n := 0
 	switch strings.ToLower(kind) {
 	case "grant":
-		if g, ok := b.DB.Grants[id]; ok && !g.Revoked {
+		if g, ok := b.DB.Grant(id); ok && !g.Revoked {
 			g.Revoked = true
 			g.RevokedReason = reason
+			if err := b.DB.PutGrant(g); err != nil {
+				return 0, err
+			}
 			n++
 			b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", now.UnixNano()), Timestamp: now, TenantID: g.TenantID, Actor: "control-plane", GrantID: g.ID, Action: "revoke", Decision: "allow", Detail: "grant revoked: " + reason})
 		}
 	case "session":
-		if s, ok := b.DB.Sessions[id]; ok && !s.Revoked {
+		if s, ok := b.DB.Session(id); ok && !s.Revoked {
 			s.Revoked = true
+			if err := b.DB.PutSession(s); err != nil {
+				return 0, err
+			}
 			n++
 		}
 	case "agent":
-		if a, ok := b.DB.Agents[id]; ok && !a.Suspended {
+		if a, ok := b.DB.Agent(id); ok && !a.Suspended {
 			a.Suspended = true
+			if err := b.DB.PutAgent(a); err != nil {
+				return 0, err
+			}
 			n++
-			for _, g := range b.DB.Grants {
+			for _, g := range b.DB.ListGrants("") {
 				if g.AgentID == id && !g.Revoked {
 					g.Revoked = true
 					g.RevokedReason = reason
+					if err := b.DB.PutGrant(g); err != nil {
+						return 0, err
+					}
 					n++
 					b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", now.UnixNano()), Timestamp: now, TenantID: g.TenantID, Actor: "control-plane", GrantID: g.ID, Action: "revoke", Decision: "allow", Detail: "grant revoked by agent cascade: " + reason})
 				}
 			}
 		}
 	case "user":
-		for _, g := range b.DB.Grants {
+		for _, g := range b.DB.ListGrants("") {
 			if g.UserID == id && !g.Revoked {
 				g.Revoked = true
 				g.RevokedReason = reason
+				if err := b.DB.PutGrant(g); err != nil {
+					return 0, err
+				}
 				n++
 				b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", now.UnixNano()), Timestamp: now, TenantID: g.TenantID, Actor: "control-plane", GrantID: g.ID, Action: "revoke", Decision: "allow", Detail: "grant revoked by user cascade: " + reason})
 			}

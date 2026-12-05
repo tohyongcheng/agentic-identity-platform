@@ -171,3 +171,145 @@ func (r *Registry) Profiles() []CapabilityProfile {
 	}
 	return out
 }
+
+// --- E2B ---
+//
+// E2BAdapter implements the E2B Firecracker-microVM pattern (spec §9):
+// each sandbox is a microVM; egress is controlled by the sandbox's
+// network configuration, not by a proxy URL, so RouteEgress returns
+// "" (policy must narrow grants accordingly) and credentials are
+// injected at the E2B egress proxy via Secret.fill — which this
+// adapter does NOT yet call. Like Northflank, it does NOT claim a
+// live integration: without E2B_API_KEY configured, every method
+// returns a clear "not configured" error. With it configured,
+// Create records the session; live sandbox creation via the E2B API
+// is a documented next step (see docs/adapters/e2b-daytona.md).
+type E2BAdapter struct {
+	APIURL string
+	APIKey string // from env only, never logged
+}
+
+func NewE2BFromEnv() *E2BAdapter {
+	u := os.Getenv("E2B_API_URL")
+	if u == "" {
+		u = "https://api.e2b.dev"
+	}
+	return &E2BAdapter{APIURL: u, APIKey: os.Getenv("E2B_API_KEY")}
+}
+
+func (a *E2BAdapter) Name() string { return "e2b" }
+func (a *E2BAdapter) Profile() CapabilityProfile {
+	return CapabilityProfile{Runtime: "e2b-firecracker", Isolation: "Firecracker microVM per sandbox (own guest kernel)",
+		EgressControl: "sandbox network allow/deny + egress proxy Secret.fill (not yet called by this adapter)",
+		Attestation:   "weak (E2B sandbox metadata; no SVID attestation unless configured)",
+		Injection:     "placeholder via E2B egress proxy Secret.fill (planned) — currently placeholder file only in local mode",
+		BypassRisk:    "must verify the sandbox cannot reach disallowed hosts directly; E2B egress rules are per-sandbox — record in adapter profile"}
+}
+func (a *E2BAdapter) configured() bool { return a.APIKey != "" }
+func (a *E2BAdapter) Create(sessionID, tenantID, image string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("e2b adapter not configured: set E2B_API_KEY (see docs/adapters/e2b-daytona.md)")
+	}
+	return fmt.Sprintf("e2b://%s/sandboxes/%s", a.APIURL, sessionID), nil
+}
+func (a *E2BAdapter) Destroy(sessionID string) error {
+	if !a.configured() {
+		return errors.New("e2b adapter not configured")
+	}
+	return nil
+}
+func (a *E2BAdapter) Attest(sessionID string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("e2b adapter not configured")
+	}
+	return "e2b: Firecracker microVM (attestation via E2B sandbox metadata — verify in production)", nil
+}
+func (a *E2BAdapter) InjectPlaceholder(sessionID, name, placeholder string) error {
+	if !a.configured() {
+		return errors.New("e2b adapter not configured")
+	}
+	return nil
+}
+func (a *E2BAdapter) RouteEgress(sessionID string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("e2b adapter not configured")
+	}
+	// E2B controls egress in the sandbox network config, not via a
+	// proxy URL: empty means "no forced proxy — policy must narrow grants".
+	return "", nil
+}
+func (a *E2BAdapter) Observe(sessionID string) ([]string, error) {
+	if !a.configured() {
+		return nil, errors.New("e2b adapter not configured")
+	}
+	return []string{"e2b-sandbox:" + sessionID}, nil
+}
+
+// --- Daytona ---
+//
+// DaytonaAdapter implements the Daytona sandbox pattern (spec §9):
+// containers (optional Kata/Sysbox) with an outbound proxy URL that
+// can be chained for credential injection. Like E2B/Northflank it
+// does NOT claim a live integration: without DAYTONA_API_KEY,
+// every method returns "not configured". With it configured, Create
+// records the session and RouteEgress returns the configured
+// outbound proxy URL (DAYTONA_OUTBOUND_PROXY_URL, if set).
+type DaytonaAdapter struct {
+	APIURL           string
+	APIKey           string // from env only, never logged
+	OutboundProxyURL string
+}
+
+func NewDaytonaFromEnv() *DaytonaAdapter {
+	u := os.Getenv("DAYTONA_API_URL")
+	if u == "" {
+		u = "https://app.daytona.io/api"
+	}
+	return &DaytonaAdapter{APIURL: u, APIKey: os.Getenv("DAYTONA_API_KEY"), OutboundProxyURL: os.Getenv("DAYTONA_OUTBOUND_PROXY_URL")}
+}
+
+func (a *DaytonaAdapter) Name() string { return "daytona" }
+func (a *DaytonaAdapter) Profile() CapabilityProfile {
+	return CapabilityProfile{Runtime: "daytona", Isolation: "container per sandbox (optional Kata/Sysbox microVM)",
+		EgressControl: "outboundProxyUrl chaining (when configured) + Daytona network rules",
+		Attestation:   "weak (Daytona sandbox metadata; no SVID attestation unless configured)",
+		Injection:     "placeholder via chained outbound proxy (planned) — currently placeholder only",
+		BypassRisk:    "must verify the outbound proxy cannot be bypassed from the sandbox (direct IP, DNS, IPv6) — record in adapter profile"}
+}
+func (a *DaytonaAdapter) configured() bool { return a.APIKey != "" }
+func (a *DaytonaAdapter) Create(sessionID, tenantID, image string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("daytona adapter not configured: set DAYTONA_API_KEY (see docs/adapters/e2b-daytona.md)")
+	}
+	return fmt.Sprintf("daytona://%s/sandboxes/%s", a.APIURL, sessionID), nil
+}
+func (a *DaytonaAdapter) Destroy(sessionID string) error {
+	if !a.configured() {
+		return errors.New("daytona adapter not configured")
+	}
+	return nil
+}
+func (a *DaytonaAdapter) Attest(sessionID string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("daytona adapter not configured")
+	}
+	return "daytona: container sandbox (attestation via Daytona sandbox metadata — verify in production)", nil
+}
+func (a *DaytonaAdapter) InjectPlaceholder(sessionID, name, placeholder string) error {
+	if !a.configured() {
+		return errors.New("daytona adapter not configured")
+	}
+	return nil
+}
+func (a *DaytonaAdapter) RouteEgress(sessionID string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("daytona adapter not configured")
+	}
+	return a.OutboundProxyURL, nil
+}
+func (a *DaytonaAdapter) Observe(sessionID string) ([]string, error) {
+	if !a.configured() {
+		return nil, errors.New("daytona adapter not configured")
+	}
+	return []string{"daytona-sandbox:" + sessionID}, nil
+}

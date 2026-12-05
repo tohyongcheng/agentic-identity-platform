@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tohyongcheng/agentic-identity-platform/internal/adapters"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/attest"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/gateway"
@@ -24,7 +25,7 @@ import (
 )
 
 type Server struct {
-	DB              *store.DB
+	DB              store.Store
 	Vault           *vault.Vault
 	Broker          *broker.Broker
 	Sessions        *auth.SessionManager
@@ -39,6 +40,11 @@ type Server struct {
 	// rotate / revoke-all endpoints use it; no endpoint ever returns
 	// a secret value.
 	Secrets *secrets.Registry
+	// PDP is the policy decision point for gateway calls.
+	// Nil means the built-in engine (policy.BuiltinPDP).
+	PDP policy.PDP
+	// Attestor, when set, is used by the /v1/attest endpoint.
+	Attestor attest.Attestor
 }
 
 func NewID(prefix string) string {
@@ -124,7 +130,7 @@ func (s *Server) audit(u *store.User, tenantID, action, decision, detail string)
 // --- health / meta ---
 
 func (s *Server) Health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"status": "ok", "mode": s.Mode, "version": "0.1.0"})
+	writeJSON(w, 200, map[string]any{"status": "ok", "mode": s.Mode, "version": "0.2.0"})
 }
 
 func (s *Server) LocalStatus(w http.ResponseWriter, r *http.Request) {
@@ -153,14 +159,8 @@ func (s *Server) DevLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", "email required")
 		return
 	}
-	// Find or create the user in the demo tenant.
-	var u *store.User
-	for _, cand := range s.DB.Users {
-		if cand.Email == body.Email {
-			u = cand
-			break
-		}
-	}
+	// Find the user in any tenant (dev login is for seeded demo users).
+	u, _ := s.DB.UserByEmail("", body.Email)
 	if u == nil {
 		writeErr(w, 404, "user_not_found", "no such user — use a seeded demo user (admin@acme.example) or log in via OIDC")
 		return
@@ -228,11 +228,10 @@ func (s *Server) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var u *store.User
-	for _, cand := range s.DB.Users {
-		if cand.Email == email || (sub != "" && cand.Subject == sub) {
-			u = cand
-			break
-		}
+	if cand, ok := s.DB.UserByEmail("", email); ok {
+		u = cand
+	} else if sub != "" {
+		u, _ = s.DB.UserBySubject("", sub)
 	}
 	if u == nil {
 		writeErr(w, 403, "user_not_provisioned", "OIDC login succeeded but no platform user exists for "+email+" — provision via SCIM or a tenant admin")
@@ -240,6 +239,7 @@ func (s *Server) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	u.Subject = sub
 	u.Name = name2
+	_ = s.DB.PutUser(u) // persist OIDC subject (no-op for the file DB's pointer aliasing)
 	s.Sessions.SetCookie(w, u.ID)
 	s.audit(u, u.TenantID, "login", "allow", "oidc provider="+name)
 	http.Redirect(w, r, "/ui", http.StatusFound)
@@ -331,19 +331,19 @@ func (s *Server) Revoke(w http.ResponseWriter, r *http.Request) {
 func (s *Server) revokeTargetInTenant(kind, id, tenantID string) bool {
 	switch kind {
 	case "grant":
-		if g, ok := s.DB.Grants[id]; ok {
+		if g, ok := s.DB.Grant(id); ok {
 			return g.TenantID == tenantID
 		}
 	case "session":
-		if sess, ok := s.DB.Sessions[id]; ok {
+		if sess, ok := s.DB.Session(id); ok {
 			return sess.TenantID == tenantID
 		}
 	case "agent":
-		if a, ok := s.DB.Agents[id]; ok {
+		if a, ok := s.DB.Agent(id); ok {
 			return a.TenantID == tenantID
 		}
 	case "user":
-		if usr, ok := s.DB.Users[id]; ok {
+		if usr, ok := s.DB.User(id); ok {
 			return usr.TenantID == tenantID
 		}
 	}
@@ -377,12 +377,12 @@ func (s *Server) GatewayCall(w http.ResponseWriter, r *http.Request) {
 		body.Placeholder = "oa_cred_demo_xxx"
 	}
 	// Policy check first (fail closed), then exchange, then call.
-	grant, ok := s.DB.Grants[body.GrantID]
+	grant, ok := s.DB.Grant(body.GrantID)
 	if !ok {
 		writeErr(w, 403, "grant_not_found", "grant not found")
 		return
 	}
-	dec := policy.Evaluate(s.policiesFor(grant.TenantID), policy.Request{AgentID: body.AgentID, SessionID: body.SessionID, TenantID: grant.TenantID, GrantID: grant.ID, Tool: body.Tool, Destination: body.Audience})
+	dec := s.pdp().Evaluate(s.policiesFor(grant.TenantID), policy.Request{AgentID: body.AgentID, SessionID: body.SessionID, TenantID: grant.TenantID, GrantID: grant.ID, Tool: body.Tool, Destination: body.Audience})
 	if dec.Decision != policy.Allow {
 		s.DB.AuditAppend(&store.AuditEvent{ID: NewID("evt"), Timestamp: time.Now(), TenantID: grant.TenantID, Actor: body.AgentID, GrantID: grant.ID, Action: "gateway_call", Tool: body.Tool, Destination: body.Audience, Decision: "deny", Detail: dec.Reason})
 		writeErr(w, 403, "policy_denied", dec.Reason)
@@ -403,13 +403,50 @@ func (s *Server) GatewayCall(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) policiesFor(tenantID string) []*store.Policy {
-	var out []*store.Policy
-	for _, p := range s.DB.Policies {
-		if p.TenantID == tenantID {
-			out = append(out, p)
-		}
+	return s.DB.ListPolicies(tenantID)
+}
+
+func (s *Server) pdp() policy.PDP {
+	if s.PDP != nil {
+		return s.PDP
 	}
-	return out
+	return policy.BuiltinPDP{}
+}
+
+// Attest attests an agent workload (admin/secops only). It returns
+// the attestation without SVID raw material. With no attestor
+// configured it returns 501 — it never invents an attestation.
+func (s *Server) Attest(w http.ResponseWriter, r *http.Request) {
+	u := s.requireRole(w, r, store.RoleTenantAdmin, store.RoleSecOps)
+	if u == nil {
+		return
+	}
+	if s.Attestor == nil {
+		writeErr(w, 501, "attestor_not_configured", "no attestor configured (AIP_ATTESTOR=local|spire, see docs/attestation.md)")
+		return
+	}
+	var body struct {
+		AgentID string `json:"agent_id"`
+	}
+	if err := s.decode(r, &body); err != nil || body.AgentID == "" {
+		writeErr(w, 400, "bad_request", "agent_id required")
+		return
+	}
+	agent, ok := s.DB.Agent(body.AgentID)
+	if !ok {
+		writeErr(w, 404, "agent_not_found", "no such agent")
+		return
+	}
+	at, err := s.Attestor.Attest(r.Context(), attest.AttestRequest{SPIFFEID: agent.SPIFFEID})
+	if err != nil {
+		writeErr(w, 502, "attestation_failed", err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"agent_id": agent.ID, "spiffe_id": at.SPIFFEID, "attestor": at.Attestor,
+		"svid_type": at.SVID.Type, "svid_expires_at": at.SVID.ExpiresAt,
+		"evidence": at.Evidence, "attested_at": at.AttestedAt,
+	})
 }
 
 // --- generic CRUD helpers ---
@@ -420,7 +457,7 @@ func (s *Server) listTenants(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var out []*store.Tenant
-	for _, t := range s.DB.Tenants {
+	for _, t := range s.DB.ListTenants() {
 		if u.Role == store.RoleTenantAdmin || u.Role == store.RoleSecOps || u.Role == store.RoleAuditor || t.ID == u.TenantID {
 			out = append(out, t)
 		}
@@ -442,7 +479,10 @@ func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t := &store.Tenant{ID: NewID("tnt"), Name: body.Name, Slug: body.Slug, CreatedAt: time.Now()}
-	s.DB.Tenants[t.ID] = t
+	if err := s.DB.PutTenant(t); err != nil {
+		writeErr(w, 500, "store_failed", err.Error())
+		return
+	}
 	s.audit(u, t.ID, "tenant_create", "allow", t.Name)
 	writeJSON(w, 201, t)
 }
@@ -454,33 +494,21 @@ func (s *Server) listGeneric(w http.ResponseWriter, r *http.Request, kind string
 	}
 	switch kind {
 	case "teams":
-		var out []*store.Team
-		for _, t := range s.DB.Teams {
-			if t.TenantID == u.TenantID {
-				out = append(out, t)
-			}
-		}
-		writeJSON(w, 200, map[string]any{"teams": out})
+		writeJSON(w, 200, map[string]any{"teams": s.DB.ListTeams(u.TenantID)})
 	case "agents":
-		var out []*store.Agent
-		for _, a := range s.DB.Agents {
-			if a.TenantID == u.TenantID {
-				out = append(out, a)
-			}
-		}
-		writeJSON(w, 200, map[string]any{"agents": out})
+		writeJSON(w, 200, map[string]any{"agents": s.DB.ListAgents(u.TenantID)})
 	case "grants":
 		var out []*store.Grant
-		for _, g := range s.DB.Grants {
-			if g.TenantID == u.TenantID && (u.Role != store.RoleUser || g.UserID == u.ID) {
+		for _, g := range s.DB.ListGrants(u.TenantID) {
+			if u.Role != store.RoleUser || g.UserID == u.ID {
 				out = append(out, g)
 			}
 		}
 		writeJSON(w, 200, map[string]any{"grants": out})
 	case "connections":
 		var out []map[string]any
-		for _, c := range s.DB.Connections {
-			if c.TenantID == u.TenantID && (u.Role != store.RoleUser || c.UserID == u.ID) {
+		for _, c := range s.DB.ListConnections(u.TenantID) {
+			if u.Role != store.RoleUser || c.UserID == u.ID {
 				// NEVER expose the encrypted refresh token via the list API.
 				out = append(out, map[string]any{"id": c.ID, "tenant_id": c.TenantID, "user_id": c.UserID, "provider": c.Provider, "scopes": c.Scopes, "created_at": c.CreatedAt})
 			}
@@ -515,7 +543,10 @@ func (s *Server) createGrant(w http.ResponseWriter, r *http.Request) {
 	g := &store.Grant{ID: NewID("grt"), TenantID: u.TenantID, UserID: u.ID, AgentID: body.AgentID,
 		PermissionSet: body.PermissionSet, Permissions: body.Permissions, Services: body.Services,
 		ExpiresAt: time.Now().AddDate(0, 0, body.ExpiresInDays), CreatedAt: time.Now()}
-	s.DB.Grants[g.ID] = g
+	if err := s.DB.PutGrant(g); err != nil {
+		writeErr(w, 500, "store_failed", err.Error())
+		return
+	}
 	s.audit(u, u.TenantID, "grant_create", "allow", g.PermissionSet)
 	writeJSON(w, 201, g)
 }
@@ -541,7 +572,10 @@ func (s *Server) createConnection(w http.ResponseWriter, r *http.Request) {
 	}
 	c := &store.Connection{ID: NewID("con"), TenantID: u.TenantID, UserID: u.ID, Provider: body.Provider,
 		EncryptedRefresh: enc, KeyID: s.Vault.KeyID(), Scopes: body.Scopes, CreatedAt: time.Now()}
-	s.DB.Connections[c.ID] = c
+	if err := s.DB.PutConnection(c); err != nil {
+		writeErr(w, 500, "store_failed", err.Error())
+		return
+	}
 	s.audit(u, u.TenantID, "connection_create", "allow", "provider="+body.Provider)
 	// Response never contains the refresh token, encrypted or otherwise.
 	writeJSON(w, 201, map[string]any{"id": c.ID, "provider": c.Provider, "scopes": c.Scopes, "created_at": c.CreatedAt})
@@ -560,7 +594,10 @@ func (s *Server) createTeam(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t := &store.Team{ID: NewID("team"), TenantID: u.TenantID, Name: body.Name}
-	s.DB.Teams[t.ID] = t
+	if err := s.DB.PutTeam(t); err != nil {
+		writeErr(w, 500, "store_failed", err.Error())
+		return
+	}
 	writeJSON(w, 201, t)
 }
 
@@ -577,7 +614,10 @@ func (s *Server) createPolicy(w http.ResponseWriter, r *http.Request) {
 	p.ID = NewID("pol")
 	p.TenantID = u.TenantID
 	p.Enabled = true
-	s.DB.Policies[p.ID] = &p
+	if err := s.DB.PutPolicy(&p); err != nil {
+		writeErr(w, 500, "store_failed", err.Error())
+		return
+	}
 	writeJSON(w, 201, &p)
 }
 
@@ -672,7 +712,10 @@ func (s *Server) sandboxCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sid := NewID("ses")
-	s.DB.Sessions[sid] = &store.Session{ID: sid, TenantID: u.TenantID, UserID: u.ID, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
+	if err := s.DB.PutSession(&store.Session{ID: sid, TenantID: u.TenantID, UserID: u.ID, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		writeErr(w, 500, "store_failed", err.Error())
+		return
+	}
 	runtimeID, err := a.Create(sid, u.TenantID, body.Image)
 	if err != nil {
 		writeErr(w, 502, "adapter_failed", err.Error())
@@ -706,8 +749,9 @@ func (s *Server) sandboxDestroy(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, "adapter_failed", err.Error())
 		return
 	}
-	if sess, ok := s.DB.Sessions[sid]; ok {
+	if sess, ok := s.DB.Session(sid); ok {
 		sess.Revoked = true
+		_ = s.DB.PutSession(sess)
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "session_id": sid})
 }
@@ -728,6 +772,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/mint", s.Mint)
 	mux.HandleFunc("/v1/revoke", s.Revoke)
 	mux.HandleFunc("/v1/gateway/call", s.GatewayCall)
+	mux.HandleFunc("/v1/attest", s.Attest)
 	mux.HandleFunc("/v1/secrets/rotate", s.RotateSecret)
 	mux.HandleFunc("/v1/secrets/revoke-all", s.RevokeAllSecrets)
 

@@ -1,10 +1,31 @@
 # Agentic Identity Platform
 
-> **v0.1.0 — first working version.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
+> **v0.2.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
 
 Apache 2.0 · Go (stdlib only) · No Kubernetes required · Runs on a laptop or in BYOC.
 
-Based on the architecture spec in `docs/architecture.md` (v1.1, 33 pages): seven layers, one contract per layer, pluggable sandbox runtimes.
+Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven layers, one contract per layer, pluggable sandbox runtimes.
+
+## What works in v0.2 (new since v0.1)
+
+- **Postgres store** — `store.Store` interface; in-memory + JSON file
+  DB stays the default for local mode, Postgres (pgx, BSD, free)
+  via `DATABASE_URL` for server mode. Same contract tested against
+  both backends. Live Postgres conformance is skipped without a
+  real Postgres — see `docs/postgres.md`.
+- **SPIRE / SVID attestation** — `internal/attest`: SPIFFE ID
+  validation, an `Attestor` interface, a dev-only `LocalAttestor`,
+  and a `SpireAttestor` stub (honest: no gRPC Workload API client
+  yet). The broker enforces attestation when an attestor is
+  configured; `/v1/attest` attests one agent. See
+  `docs/attestation.md`.
+- **PDP option** — `AIP_PDP=builtin|opa|cedar`: built-in engine
+  (default), OPA over HTTP (free, Apache 2.0), or a labelled
+  Cedar-compatible subset. All fail closed. See `docs/pdp.md`.
+- **E2B + Daytona adapters** — same honest pattern as Northflank:
+  configured via env, clear "not configured" error without
+  credentials, no live API call claimed. See
+  `docs/adapters/e2b-daytona.md`.
 
 ## What works in v0.1
 
@@ -38,11 +59,11 @@ Based on the architecture spec in `docs/architecture.md` (v1.1, 33 pages): seven
 |---|---|
 | Real OAuth providers (GitHub/Google/Slack) | Interface only; demo provider mints `demo_at_…` |
 | SCIM provisioning | 501 stub + design doc |
-| Postgres store | File store (JSON, 0600); Postgres in compose is for v0.2 |
-| SPIRE / SPIFFE SVIDs | SPIFFE IDs are modelled as strings; real attestation is v0.2 |
-| OPA/Cedar policy engine | Built-in rule engine with AuthZEN-shaped decisions |
-| E2B/Daytona/Modal/Vercel/Cloudflare/Microsandbox adapters | Interface defined; adapters not yet written |
-| Live Northflank API calls | Adapter records session + returns egress proxy URL; API calls are v0.2 |
+| Postgres store | `store.Store` interface; file DB default, Postgres via `DATABASE_URL` — live conformance not yet run (no Postgres in the dev VM) |
+| SPIRE / SPIFFE SVIDs | SPIFFE ID validation + `Attestor` interface + dev attestor; real gRPC Workload API client is the next step |
+| OPA/Cedar policy engine | Built-in (default), OPA client, Cedar-compatible subset — all fail closed |
+| E2B/Daytona adapters | Written, not live-tested (no credentials); Modal/Vercel/Cloudflare/Microsandbox adapters still unwritten |
+| Live Northflank / E2B / Daytona API calls | Adapters record sessions + return egress config; live API calls are v0.3 |
 | Audit sync to team server (local mode) | Queued design in `docs/laptop.md`; not yet implemented |
 | Secure Enclave / TPM-backed keys | Keychain / Secret Service where available; v0.1 reports the actual backend honestly |
 | Rate limiting / abuse controls | Not implemented in v0.1 — see `docs/enterprise-readiness.md` |
@@ -103,6 +124,9 @@ curl -s -b cookies.txt -H 'Content-Type: application/json' \
 ```
 cmd/server          API + UI server (server and local modes)
 cmd/aipd            laptop local daemon (thin wrapper, localhost only)
+internal/store      Store interface + in-memory DB + Postgres store (pgx)
+internal/attest     SPIFFE ID validation + Attestor interface (local / SPIRE stub)
+internal/policy     built-in PDP + OPA client + Cedar-subset PDP
 internal/store      tenants/teams/users/agents/grants/connections/policies/audit
 internal/vault      AES-256-GCM envelope encryption
 internal/broker     RFC 8693 exchange, machine-secret leases, cascading revoke

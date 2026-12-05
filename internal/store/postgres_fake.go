@@ -1,0 +1,221 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strings"
+	"sync"
+)
+
+// FakeQuerier is an in-memory RowQuerier for tests. It records every
+// statement (query + args) and answers from tables held in memory,
+// keyed by table name. It is NOT a Postgres — it does not parse SQL
+// beyond the table name in the FROM/INTO clause and the WHERE
+// tenant_id / id filters the store code emits. Its job is to verify
+// statement text, argument binding, tenant scoping and row mapping
+// without a live Postgres. A live-Postgres conformance test is in
+// postgres_conformance_test.go (skipped without DATABASE_URL).
+type FakeQuerier struct {
+	mu       sync.Mutex
+	ExecLog  []string // "query | arg1,arg2"
+	QueryLog []string
+	// Tables: table name -> id -> row.
+	Tables map[string]map[string]map[string]any
+	// FailNext makes the next Exec/Query return this error (fault injection).
+	FailNext error
+}
+
+func NewFakeQuerier() *FakeQuerier {
+	return &FakeQuerier{Tables: map[string]map[string]map[string]any{}}
+}
+
+func (f *FakeQuerier) log(dst *[]string, query string, args []any) {
+	parts := make([]string, len(args))
+	for i, a := range args {
+		parts[i] = fmt.Sprint(a)
+	}
+	*dst = append(*dst, query+" | "+strings.Join(parts, ","))
+}
+
+func (f *FakeQuerier) tableFor(query string) string {
+	q := strings.ToLower(query)
+	for _, t := range []string{"tenants", "teams", "users", "agents", "grants", "connections", "policies", "audit", "sessions", "leases"} {
+		if strings.Contains(q, "into "+t+" ") || strings.Contains(q, "from "+t+" ") || strings.Contains(q, "from "+t+"\n") {
+			return t
+		}
+	}
+	return ""
+}
+
+// insertArgs maps INSERT column order to row values. The store code
+// always inserts columns in the order listed in its SQL; FakeQuerier
+// reconstructs the row from the column list in the statement.
+func (f *FakeQuerier) Exec(ctx context.Context, query string, args ...any) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.log(&f.ExecLog, query, args)
+	if f.FailNext != nil {
+		err := f.FailNext
+		f.FailNext = nil
+		return err
+	}
+	// DDL (CREATE TABLE / INDEX): accept, no state.
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "CREATE") {
+		return nil
+	}
+	table := f.tableFor(query)
+	if table == "" || !strings.Contains(strings.ToUpper(query), "INSERT") {
+		return nil
+	}
+	// Parse column list between first '(' and ')'.
+	start := strings.Index(query, "(")
+	end := strings.Index(query, ")")
+	if start < 0 || end < 0 || end <= start {
+		return fmt.Errorf("fake querier: cannot parse columns in %q", query)
+	}
+	cols := strings.Split(query[start+1:end], ",")
+	if len(cols) != len(args) {
+		return fmt.Errorf("fake querier: %d columns vs %d args", len(cols), len(args))
+	}
+	if f.Tables[table] == nil {
+		f.Tables[table] = map[string]map[string]any{}
+	}
+	row := map[string]any{}
+	for i, c := range cols {
+		row[strings.TrimSpace(c)] = args[i]
+	}
+	id, _ := row["id"].(string)
+	if id == "" {
+		return fmt.Errorf("fake querier: insert without id")
+	}
+	f.Tables[table][id] = row
+	return nil
+}
+
+func (f *FakeQuerier) filterRows(table string, query string, args []any) []map[string]any {
+	rows := []map[string]any{}
+	tbl := f.Tables[table]
+	if tbl == nil {
+		return rows
+	}
+	// The store code binds filters in order: tenant_id first (if any),
+	// then id/email/subject/agent_id, then LIMIT. Reconstruct by
+	// scanning the WHERE clause for the parameter positions.
+	q := strings.ToLower(query)
+	// Collect ids in sorted order for determinism, then filter.
+	ids := make([]string, 0, len(tbl))
+	for id := range tbl {
+		ids = append(ids, id)
+	}
+	// sort
+	for i := 0; i < len(ids); i++ {
+		for j := i + 1; j < len(ids); j++ {
+			if ids[j] < ids[i] {
+				ids[i], ids[j] = ids[j], ids[i]
+			}
+		}
+	}
+	// Determine filter values by placeholder index.
+	// $1 is the first filter arg in the store's queries.
+	arg := func(n int) any {
+		if n-1 >= 0 && n-1 < len(args) {
+			return args[n-1]
+		}
+		return nil
+	}
+	_ = arg
+	for _, id := range ids {
+		row := tbl[id]
+		if f.rowMatches(row, q, args) {
+			rows = append(rows, row)
+		}
+	}
+	// LIMIT handling: last arg when query contains LIMIT. For
+	// audit (ORDER BY seq DESC) the limit applies after the
+	// newest-first reversal, which Query does below.
+	if strings.Contains(q, "order by seq desc") {
+		return rows
+	}
+	if strings.Contains(q, "limit") && len(args) > 0 {
+		if n, ok := args[len(args)-1].(int); ok && len(rows) > n {
+			rows = rows[:n]
+		}
+	}
+	return rows
+}
+
+// rowMatches applies the WHERE filters the store emits: tenant_id,
+// id, email, subject, agent_id. It matches by placeholder order:
+// the store's queries bind tenant_id as $1 when present, otherwise
+// the single filter as $1.
+func (f *FakeQuerier) rowMatches(row map[string]any, q string, args []any) bool {
+	if len(args) == 0 {
+		return true
+	}
+	// Audit ORDER BY seq DESC: reverse insertion order is approximated
+	// by reverse sorted id order in filterRows' caller; keep simple:
+	// the fake returns rows in sorted-id order and Query reverses for
+	// audit below.
+	hasTenant := strings.Contains(q, "tenant_id=$1") || strings.Contains(q, "tenant_id = $1")
+	idx := 0
+	if hasTenant {
+		if fmt.Sprint(row["tenant_id"]) != fmt.Sprint(args[0]) {
+			return false
+		}
+		idx = 1
+	}
+	// Remaining single filter (id / email / subject / agent_id).
+	rest := args[idx:]
+	if len(rest) == 0 {
+		return true
+	}
+	v := fmt.Sprint(rest[0])
+	// Match on " <col>=$" (leading space) so tenant_id=$1 does
+	// not falsely match the "id" column.
+	for _, col := range []string{"email", "subject", "agent_id", "id"} {
+		if strings.Contains(q, " "+col+"=$") || strings.Contains(q, " "+col+" = $") {
+			return fmt.Sprint(row[col]) == v
+		}
+	}
+	return true
+}
+
+func (f *FakeQuerier) Query(ctx context.Context, query string, args ...any) ([]map[string]any, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.log(&f.QueryLog, query, args)
+	if f.FailNext != nil {
+		err := f.FailNext
+		f.FailNext = nil
+		return nil, err
+	}
+	table := f.tableFor(query)
+	if table == "" {
+		return nil, fmt.Errorf("fake querier: unknown table in %q", query)
+	}
+	rows := f.filterRows(table, query, args)
+	if strings.Contains(strings.ToLower(query), "order by seq desc") {
+		// Reverse to emulate newest-first audit ordering.
+		for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
+			rows[i], rows[j] = rows[j], rows[i]
+		}
+		if len(args) > 0 {
+			if n, ok := args[len(args)-1].(int); ok && len(rows) > n {
+				rows = rows[:n]
+			}
+		}
+	}
+	return rows, nil
+}
+
+func (f *FakeQuerier) QueryRow(ctx context.Context, query string, args ...any) (map[string]any, error) {
+	rows, err := f.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, sql.ErrNoRows
+	}
+	return rows[0], nil
+}

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agentic Identity Platform API
-  version: 0.1.0
+  version: 0.2.0
   description: |
     Provider-agnostic agentic identity security. Token exchange (RFC 8693-style),
     machine-secret minting, cascading revocation, multi-tenancy, policy and
@@ -125,6 +125,8 @@ paths:
     post: {summary: "Rotate a named secret (Tenant Admin / SecOps) — response has name + version only, never a value", responses: {"200": {description: ok}, "403": {description: forbidden}}}
   /v1/secrets/revoke-all:
     post: {summary: "Break-glass: revoke every lease/secret for the caller's tenant", responses: {"200": {description: "{revoked: <count>}"}}}
+  /v1/attest:
+    post: {summary: "Attest an agent workload (Tenant Admin / SecOps) — returns attestation without SVID raw material; 501 when no attestor is configured", responses: {"200": {description: ok}, "404": {description: agent not found}, "501": {description: attestor not configured}, "502": {description: attestation failed}}}
   /v1/adapters:
     get: {summary: Sandbox adapter capability profiles, responses: {"200": {description: ok}}}
   /v1/sandbox/create:
