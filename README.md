@@ -1,6 +1,6 @@
 # Agentic Identity Platform
 
-> **v1.0.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
+> **v1.1.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
 
 Apache 2.0 · Go (stdlib only) · No Kubernetes required · Runs on a laptop or in BYOC.
 
@@ -110,7 +110,7 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 | Rate limiting / abuse controls | Implemented in v0.4b (token bucket, per-agent/grant/destination); per-process only — a shared limiter is v1.1 |
 | Master-key / DEK rotation (built-in vault) | Implemented in v0.4e (per-team DEK, master rotation, crypto-shredding) |
 | Docker Compose | `docker compose config` validated; `docker compose up` cannot run in the dev VM (runc `setns` denied) — see v0.5 notes |
-| HA multi-replica | Advisory lock + Helm PDB/probes in v1.0; **no live multi-replica K8s test yet** (no cluster in the dev VM); idempotency + quota counters are per-replica — see `docs/ha.md` |
+| HA multi-replica | Advisory lock + Helm PDB/probes in v1.0; **no live multi-replica K8s test yet** (no cluster in the dev VM); idempotency + quota counters + registry + SSF replay/outbox are shared in Postgres since v1.1 — see `docs/ha.md` |
 | In-process TLS | Implemented in v1.0 (`AIP_TLS_CERT`/`AIP_TLS_KEY`, min TLS 1.2) — see `docs/tls.md` |
 | Idempotency / pagination / CLI | Implemented in v1.0 — see `docs/api.md` |
 | SSF/CAEP revocation | Implemented (v0.4d): signed SETs, revocation cache, latency measurement; no retry queue, no persistent jti replay store yet |

@@ -99,14 +99,11 @@ type Broker struct {
 	// alone cannot exchange.
 	EnforceProof bool
 
-	// Daily call quotas (v1.0, spec §7): successful exchanges per
-	// (tenant, team) and per tenant, reset at UTC midnight. These
-	// counters are in-process only — a multi-replica deployment
-	// enforces them per replica, so the effective ceiling is
-	// replicas × cap. A shared (Redis/Postgres) counter is a v1.1
-	// item; see docs/ha.md. Counters are never persisted: a restart
-	// resets the day's counts (fail-open on quota only — every
-	// other decision still fails closed).
+	// QuotaStore, when set, is the shared daily-quota backend
+	// (server mode with Postgres, v1.1). Nil means the in-process
+	// counters below.
+	QuotaStore store.QuotaBackend
+
 	quotaMu     sync.Mutex
 	quotaDay    string
 	quotaTeam   map[string]int
@@ -115,8 +112,17 @@ type Broker struct {
 
 // quotaCounts returns today's successful-exchange counts for the
 // agent's team and tenant. teamID "" counts under the tenant key
-// only.
+// only. With a shared QuotaStore the counts come from Postgres;
+// a store error is fail-open on quota only (0, 0).
 func (b *Broker) quotaCounts(tenantID, teamID string) (teamCalls, tenantCalls int) {
+	if b.QuotaStore != nil {
+		day := b.now().UTC().Format("2006-01-02")
+		teamCalls, tenantCalls, err := b.QuotaStore.Counts(day, tenantID, teamID)
+		if err != nil {
+			return 0, 0
+		}
+		return teamCalls, tenantCalls
+	}
 	b.quotaMu.Lock()
 	defer b.quotaMu.Unlock()
 	b.quotaResetLocked()
@@ -128,7 +134,14 @@ func (b *Broker) quotaCounts(tenantID, teamID string) (teamCalls, tenantCalls in
 }
 
 // quotaRecord counts one successful exchange for the team and tenant.
+// With a shared QuotaStore the increment is durable in Postgres;
+// a store error is swallowed (fail-open on quota only).
 func (b *Broker) quotaRecord(tenantID, teamID string) {
+	if b.QuotaStore != nil {
+		day := b.now().UTC().Format("2006-01-02")
+		_ = b.QuotaStore.Increment(day, tenantID, teamID)
+		return
+	}
 	b.quotaMu.Lock()
 	defer b.quotaMu.Unlock()
 	b.quotaResetLocked()
@@ -437,8 +450,11 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 	// and tenant, the leaf must be this grant's agent, depth must
 	// be within the tenant's configured maximum, and the effective
 	// permission is the intersection of every hop's permissions.
+	// v1.1: when an attestor is configured, every hop is also
+	// attested (VerifyAttested); the leaf attestation below then
+	// re-checks the calling workload itself.
 	tenant, _ := b.DB.Tenant(grant.TenantID)
-	verified, err := chain.Verify(b.DB, tenant, grant, req.ActChain, now)
+	verified, err := chain.VerifyAttested(context.Background(), b.DB, tenant, grant, req.ActChain, now, b.Attestor)
 	if err != nil {
 		b.audit(grant, req, "exchange", "deny", "chain verification failed: "+err.Error())
 		return nil, err

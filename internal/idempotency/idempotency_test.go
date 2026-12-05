@@ -30,10 +30,10 @@ func TestGetPutRoundTrip(t *testing.T) {
 func TestExpiry(t *testing.T) {
 	s := New()
 	s.Put("k", 200, []byte("x"))
-	// Back-date the entry past TTL.
-	s.mu.Lock()
-	s.entries["k"].storedAt = time.Now().Add(-25 * time.Hour)
-	s.mu.Unlock()
+	// Back-date the entry past TTL (via the in-memory backend).
+	s.mem.mu.Lock()
+	s.mem.entries["k"].storedAt = time.Now().Add(-25 * time.Hour)
+	s.mem.mu.Unlock()
 	if _, _, ok := s.Get("k"); ok {
 		t.Fatal("expired entry was replayed")
 	}

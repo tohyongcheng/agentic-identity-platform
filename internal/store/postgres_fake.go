@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -41,8 +42,8 @@ func (f *FakeQuerier) log(dst *[]string, query string, args []any) {
 
 func (f *FakeQuerier) tableFor(query string) string {
 	q := strings.ToLower(query)
-	for _, t := range []string{"tenants", "teams", "users", "agents", "grants", "connections", "policies", "audit", "audit_anchors", "sessions", "leases", "approvals", "token_exceptions"} {
-		if strings.Contains(q, "into "+t+" ") || strings.Contains(q, "from "+t+" ") || strings.Contains(q, "from "+t+"\n") {
+	for _, t := range []string{"tenants", "teams", "users", "agents", "grants", "connections", "policies", "audit", "audit_anchors", "sessions", "leases", "approvals", "token_exceptions", "idempotency_keys", "daily_quotas", "registry_tools", "registry_cards", "signal_replay", "signal_outbox"} {
+		if strings.Contains(q, "into "+t+" ") || strings.Contains(q, "from "+t+" ") || strings.Contains(q, "from "+t+"\n") || strings.Contains(q, "update "+t+" ") || strings.Contains(q, "update "+t+"\n") {
 			return t
 		}
 	}
@@ -73,8 +74,13 @@ func (f *FakeQuerier) Exec(ctx context.Context, query string, args ...any) error
 	if table == "" {
 		return nil
 	}
-	// DELETE: remove rows matching the store's WHERE filters
-	// (tenant_id=$1, and ts < $2 for audit retention pruning).
+	// UPDATE: apply SET assignments to rows matching the WHERE
+	// filters (v1.1 shared stores: daily_quotas, registry_cards,
+	// signal_outbox).
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "UPDATE") {
+		return f.applyUpdate(table, query, args)
+	}
+	// DELETE: remove rows matching the store's WHERE filters.
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "DELETE") {
 		for id, row := range f.Tables[table] {
 			if f.rowMatchesDelete(row, query, args) {
@@ -109,35 +115,156 @@ func (f *FakeQuerier) Exec(ctx context.Context, query string, args ...any) error
 		id, _ = row["tenant_id"].(string)
 	}
 	if id == "" {
+		// v1.1 shared tables: idempotency_keys (key), signal_replay
+		// (jti), registry_cards (agent_id), daily_quotas (day|scope).
+		if k, ok := row["key"].(string); ok && k != "" {
+			id = k
+		} else if j, ok := row["jti"].(string); ok && j != "" {
+			id = j
+		} else if a, ok := row["agent_id"].(string); ok && a != "" {
+			id = a
+		} else if d, ok := row["day"].(string); ok {
+			id = d + "|" + fmt.Sprint(row["scope"])
+		}
+	}
+	if id == "" {
 		return fmt.Errorf("fake querier: insert without id")
 	}
 	f.Tables[table][id] = row
 	return nil
 }
 
-// rowMatchesDelete applies the DELETE filters the store emits:
-// tenant_id=$1, and ts < $2 for audit retention pruning.
-func (f *FakeQuerier) rowMatchesDelete(row map[string]any, query string, args []any) bool {
-	q := strings.ToLower(query)
-	if strings.Contains(q, "tenant_id=$1") && len(args) > 0 {
-		if fmt.Sprint(row["tenant_id"]) != fmt.Sprint(args[0]) {
-			return false
-		}
+// whereFilter is one `col op $n` predicate parsed from a WHERE
+// clause (v1.1: the shared-store queries bind several filters).
+type whereFilter struct {
+	col string
+	op  string
+	idx int // 1-based placeholder number
+}
+
+var whereRe = regexp.MustCompile(`([a-z_]+)\s*(=|<=|>=|<|>)\s*\$(\d+)`)
+
+func parseWhere(query string) []whereFilter {
+	var out []whereFilter
+	for _, m := range whereRe.FindAllStringSubmatch(strings.ToLower(query), -1) {
+		var idx int
+		fmt.Sscanf(m[3], "%d", &idx)
+		out = append(out, whereFilter{col: m[1], op: m[2], idx: idx})
 	}
-	if strings.Contains(q, "ts < $2") && len(args) > 1 {
-		ts, ok := row["ts"].(time.Time)
-		if !ok {
+	return out
+}
+
+// rowMatchesWhere reports whether row satisfies every predicate.
+// Equality compares with fmt.Sprint (covers string/bool/int);
+// </<=/> compare time.Time values.
+func rowMatchesWhere(row map[string]any, filters []whereFilter, args []any) bool {
+	for _, flt := range filters {
+		if flt.idx < 1 || flt.idx > len(args) {
 			return false
 		}
-		before, ok := args[1].(time.Time)
-		if !ok {
-			return false
-		}
-		if !ts.Before(before) {
-			return false
+		want := args[flt.idx-1]
+		got := row[flt.col]
+		switch flt.op {
+		case "=":
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				return false
+			}
+		case "<", "<=", ">", ">=":
+			gt, ok1 := got.(time.Time)
+			wt, ok2 := want.(time.Time)
+			if !ok1 || !ok2 {
+				return false
+			}
+			switch flt.op {
+			case "<":
+				if !gt.Before(wt) {
+					return false
+				}
+			case "<=":
+				if gt.After(wt) {
+					return false
+				}
+			case ">":
+				if !gt.After(wt) {
+					return false
+				}
+			case ">=":
+				if gt.Before(wt) {
+					return false
+				}
+			}
 		}
 	}
 	return true
+}
+
+// applyUpdate applies `UPDATE table SET col=$n,... WHERE ...` to
+// the fake table. SET assignments may reference a placeholder or,
+// for count arithmetic the store code does in Go, a literal value
+// passed as an argument.
+func (f *FakeQuerier) applyUpdate(table, query string, args []any) error {
+	lower := strings.ToLower(query)
+	setIdx := strings.Index(lower, " set ")
+	whereIdx := strings.Index(lower, " where ")
+	if setIdx < 0 {
+		return fmt.Errorf("fake querier: UPDATE without SET in %q", query)
+	}
+	setPart := query[setIdx+5:]
+	if whereIdx >= 0 {
+		setPart = query[setIdx+5 : whereIdx]
+	}
+	var assigns []whereFilter
+	for _, part := range strings.Split(setPart, ",") {
+		part = strings.TrimSpace(part)
+		kv := strings.SplitN(part, "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		col := strings.TrimSpace(kv[0])
+		rhs := strings.TrimSpace(kv[1])
+		if strings.HasPrefix(rhs, "$") {
+			var idx int
+			fmt.Sscanf(rhs[1:], "%d", &idx)
+			assigns = append(assigns, whereFilter{col: col, op: "=", idx: idx})
+			continue
+		}
+		// Literal assignment (e.g. revoked=TRUE).
+		switch strings.ToUpper(rhs) {
+		case "TRUE":
+			assigns = append(assigns, whereFilter{col: col, op: "lit", idx: 0})
+		case "FALSE":
+			assigns = append(assigns, whereFilter{col: col, op: "litfalse", idx: 0})
+		}
+	}
+	var filters []whereFilter
+	if whereIdx >= 0 {
+		filters = parseWhere(query[whereIdx:])
+	}
+	for _, row := range f.Tables[table] {
+		if !rowMatchesWhere(row, filters, args) {
+			continue
+		}
+		for _, a := range assigns {
+			switch a.op {
+			case "lit":
+				row[a.col] = true
+			case "litfalse":
+				row[a.col] = false
+			default:
+				if a.idx >= 1 && a.idx <= len(args) {
+					row[a.col] = args[a.idx-1]
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// rowMatchesDelete applies the DELETE filters the store emits:
+// tenant_id=$1, and ts < $2 for audit retention pruning, plus the
+// v1.1 shared-store deletes (key=$1, expires_at < $1, id=$1).
+func (f *FakeQuerier) rowMatchesDelete(row map[string]any, query string, args []any) bool {
+	return rowMatchesWhere(row, parseWhere(query), args)
 }
 
 func (f *FakeQuerier) filterRows(table string, query string, args []any) []map[string]any {
@@ -192,40 +319,15 @@ func (f *FakeQuerier) filterRows(table string, query string, args []any) []map[s
 	return rows
 }
 
-// rowMatches applies the WHERE filters the store emits: tenant_id,
-// id, email, subject, agent_id. It matches by placeholder order:
-// the store's queries bind tenant_id as $1 when present, otherwise
-// the single filter as $1.
+// rowMatches applies the WHERE filters the store emits, parsed
+// generically as `col op $n` predicates (tenant_id, id, email,
+// subject, agent_id, day/scope, key, revoked, ...). It matches by
+// placeholder order: the store's queries bind filters in order.
 func (f *FakeQuerier) rowMatches(row map[string]any, q string, args []any) bool {
 	if len(args) == 0 {
 		return true
 	}
-	// Audit ORDER BY seq DESC: reverse insertion order is approximated
-	// by reverse sorted id order in filterRows' caller; keep simple:
-	// the fake returns rows in sorted-id order and Query reverses for
-	// audit below.
-	hasTenant := strings.Contains(q, "tenant_id=$1") || strings.Contains(q, "tenant_id = $1")
-	idx := 0
-	if hasTenant {
-		if fmt.Sprint(row["tenant_id"]) != fmt.Sprint(args[0]) {
-			return false
-		}
-		idx = 1
-	}
-	// Remaining single filter (id / email / subject / agent_id).
-	rest := args[idx:]
-	if len(rest) == 0 {
-		return true
-	}
-	v := fmt.Sprint(rest[0])
-	// Match on " <col>=$" (leading space) so tenant_id=$1 does
-	// not falsely match the "id" column.
-	for _, col := range []string{"email", "subject", "agent_id", "id"} {
-		if strings.Contains(q, " "+col+"=$") || strings.Contains(q, " "+col+" = $") {
-			return fmt.Sprint(row[col]) == v
-		}
-	}
-	return true
+	return rowMatchesWhere(row, parseWhere(q), args)
 }
 
 func (f *FakeQuerier) Query(ctx context.Context, query string, args ...any) ([]map[string]any, error) {
@@ -270,11 +372,19 @@ func (f *FakeQuerier) QueryRow(ctx context.Context, query string, args ...any) (
 // fakeTx is the test double for Tx (v1.0). Exec delegates to the
 // fake querier (so statements are recorded and INSERTs land in the
 // tables); Commit/Rollback are no-ops — the fake has no real
-// transaction isolation, which the tests do not rely on.
+// transaction isolation, which the tests do not rely on. Query and
+// QueryRow delegate too, so AuditAppendErr can read the chain head
+// inside the tx (v1.1) in tests.
 type fakeTx struct{ f *FakeQuerier }
 
 func (t *fakeTx) Exec(ctx context.Context, query string, args ...any) error {
 	return t.f.Exec(ctx, query, args...)
+}
+func (t *fakeTx) Query(ctx context.Context, query string, args ...any) ([]map[string]any, error) {
+	return t.f.Query(ctx, query, args...)
+}
+func (t *fakeTx) QueryRow(ctx context.Context, query string, args ...any) (map[string]any, error) {
+	return t.f.QueryRow(ctx, query, args...)
 }
 func (t *fakeTx) Commit() error   { return nil }
 func (t *fakeTx) Rollback() error { return nil }

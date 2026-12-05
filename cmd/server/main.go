@@ -259,6 +259,15 @@ func main() {
 			return db.ListPolicies(tenantID)
 		},
 	}
+	// Shared daily quotas (v1.1): when the store implements the
+	// quota seam, every replica enforces the same ceiling from
+	// Postgres (or the in-process counters of the file DB in
+	// local mode). Without it the broker falls back to its own
+	// in-process counters.
+	if qb, ok := db.(store.QuotaBackend); ok {
+		br.QuotaStore = qb
+		log.Printf("quota: shared store")
+	}
 
 	// Secret providers — free / open source only, no paid tier.
 	// Default is the built-in local vault; Infisical (MIT core),
@@ -409,6 +418,16 @@ func main() {
 		log.Printf("ssf: no AIP_SSF_SECRET — signals work in-process only, receiver refuses SETs")
 	}
 	br.Signals = sigHub
+	// Persistent SSF/CAEP stores (v1.1): in server mode with
+	// Postgres, replayed SETs are remembered and failed
+	// transmissions are retried from the shared outbox by any
+	// replica; in local mode the hub uses its in-memory stores.
+	if pg, ok := db.(*store.PostgresStore); ok {
+		sigHub.Replay = pg.SignalReplayStore()
+		sigHub.Outbox = pg.SignalOutboxStore()
+		go sigHub.RetryLoop(context.Background(), 10*time.Second)
+		log.Printf("ssf: persistent replay + outbox (postgres)")
+	}
 
 	// SVID rotation watcher (v0.4d): when attesting via SPIRE, watch
 	// the agent's X.509 context stream in the background and log
@@ -485,6 +504,28 @@ func main() {
 		}
 	}
 	toolRegistry := registry.New(cardSeed)
+	// Registry persistence (v1.1): in server mode with Postgres,
+	// tools and agent cards are loaded from the shared registry
+	// tables at startup and written through on every change, so
+	// they survive a restart; in local mode the registry stays
+	// in-memory.
+	if pg, ok := db.(*store.PostgresStore); ok {
+		if err := toolRegistry.SetStore(pg.RegistryStore()); err != nil {
+			log.Printf("registry: failed to load from postgres: %v", err)
+		} else {
+			log.Printf("registry: postgres-backed")
+		}
+	}
+
+	// Idempotency (v1.1): in server mode with Postgres, replay
+	// records live in the shared idempotency_keys table, so a
+	// retry routed to another replica still replays; otherwise
+	// the in-memory store.
+	idemStore := idempotency.New()
+	if b, ok := db.(idempotency.Backend); ok {
+		idemStore = idempotency.NewWithBackend(b)
+		log.Printf("idempotency: shared store (postgres)")
+	}
 
 	srv := &api.Server{
 		DB: db, Vault: vlt, Broker: br, PDP: pdp, Attestor: attestor,
@@ -516,7 +557,7 @@ func main() {
 		SSFSecret:       ssfSecret,
 		Registry:        toolRegistry,
 		Obs:             obs,
-		Idempotency:     idempotency.New(),
+		Idempotency:     idemStore,
 	}
 
 	mux := http.NewServeMux()

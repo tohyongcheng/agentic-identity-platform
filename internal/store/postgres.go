@@ -50,6 +50,11 @@ func (a *sqlAdapter) Query(ctx context.Context, query string, args ...any) ([]ma
 		return nil, err
 	}
 	defer rows.Close()
+	return rowsToMaps(rows)
+}
+
+// rowsToMaps converts *sql.Rows to the map form RowQuerier returns.
+func rowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
 	cols, err := rows.Columns()
 	if err != nil {
 		return nil, err
@@ -84,12 +89,16 @@ func (a *sqlAdapter) QueryRow(ctx context.Context, query string, args ...any) (m
 	return rows[0], nil
 }
 
-// Tx is one database transaction. Exec runs inside it; Commit
-// persists, Rollback discards. Used by AuditAppendErr so a
-// multi-replica deployment can serialise audit-chain appends per
-// tenant with a Postgres advisory lock (v1.0, spec §11 / docs/ha.md).
+// Tx is one database transaction. Exec/Query/QueryRow run inside
+// it; Commit persists, Rollback discards. Used by AuditAppendErr
+// so a multi-replica deployment can serialise audit-chain appends
+// per tenant with a Postgres advisory lock (v1.0) and read the
+// chain head inside the same transaction (v1.1, spec §11 /
+// docs/ha.md).
 type Tx interface {
 	Exec(ctx context.Context, query string, args ...any) error
+	Query(ctx context.Context, query string, args ...any) ([]map[string]any, error)
+	QueryRow(ctx context.Context, query string, args ...any) (map[string]any, error)
 	Commit() error
 	Rollback() error
 }
@@ -105,6 +114,24 @@ type sqlTx struct{ tx *sql.Tx }
 func (t *sqlTx) Exec(ctx context.Context, query string, args ...any) error {
 	_, err := t.tx.ExecContext(ctx, query, args...)
 	return err
+}
+func (t *sqlTx) Query(ctx context.Context, query string, args ...any) ([]map[string]any, error) {
+	rows, err := t.tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return rowsToMaps(rows)
+}
+func (t *sqlTx) QueryRow(ctx context.Context, query string, args ...any) (map[string]any, error) {
+	rows, err := t.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, sql.ErrNoRows
+	}
+	return rows[0], nil
 }
 func (t *sqlTx) Commit() error   { return t.tx.Commit() }
 func (t *sqlTx) Rollback() error { return t.tx.Rollback() }
@@ -277,15 +304,18 @@ CREATE INDEX IF NOT EXISTS idx_audit_tenant ON audit(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_tenant ON sessions(tenant_id);
 `
 
-// Migrate applies MigrationDDL statement by statement.
+// Migrate applies MigrationDDL statement by statement, then the
+// v1.1 shared-store tables (SharedMigrationDDL).
 func (s *PostgresStore) Migrate(ctx context.Context) error {
-	for _, stmt := range strings.Split(MigrationDDL, ";") {
-		stmt = strings.TrimSpace(stmt)
-		if stmt == "" {
-			continue
-		}
-		if err := s.q.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("postgres migrate: %w", err)
+	for _, ddl := range []string{MigrationDDL, SharedMigrationDDL} {
+		for _, stmt := range strings.Split(ddl, ";") {
+			stmt = strings.TrimSpace(stmt)
+			if stmt == "" {
+				continue
+			}
+			if err := s.q.Exec(ctx, stmt); err != nil {
+				return fmt.Errorf("postgres migrate: %w", err)
+			}
 		}
 	}
 	return nil
@@ -976,10 +1006,12 @@ func (s *PostgresStore) AuditAppendErr(e *AuditEvent) error {
 	// lock is transaction-scoped on hashtext(tenant_id) and released
 	// at COMMIT; it never blocks other tenants. A lock failure
 	// aborts before the INSERT, so a failed append never leaves a
-	// half-written chain link. (The head read below still goes
-	// through the pool, not the tx — it sees committed state, and
-	// the lock serialises it against other appends. Reading the
-	// head inside the tx is a v1.1 item.)
+	// half-written chain link.
+	// v1.1: the chain head (and the retention anchor) are read
+	// through the transaction, not the pool, so the head read,
+	// the hash computation and the INSERT are one atomic unit:
+	// no committed append from another replica can land between
+	// the read and the insert.
 	var tx Tx
 	if tq, ok := s.q.(TxQuerier); ok {
 		var err error
@@ -992,15 +1024,19 @@ func (s *PostgresStore) AuditAppendErr(e *AuditEvent) error {
 			return fmt.Errorf("audit advisory lock: %w", err)
 		}
 	}
+	headQ := s.q
+	if tx != nil {
+		headQ = tx // Tx satisfies RowQuerier
+	}
 	// Chain head: the latest inserted event for this tenant. If
 	// everything was pruned, the anchor table holds the last
 	// pruned hash (and its sequence).
 	var head string
 	var seq int64 = 1
-	if got := s.auditListLocked(e.TenantID, 1); len(got) > 0 {
+	if got := s.auditListWith(headQ, e.TenantID, 1); len(got) > 0 {
 		head = got[0].Hash
 		seq = got[0].Seq + 1
-	} else if row, err := s.q.QueryRow(s.ctx(),
+	} else if row, err := headQ.QueryRow(s.ctx(),
 		`SELECT anchor_hash, anchor_seq FROM audit_anchors WHERE tenant_id=$1`, e.TenantID); err == nil {
 		head = strVal(row, "anchor_hash")
 		seq = int64Val(row, "anchor_seq") + 1
@@ -1042,15 +1078,22 @@ func (s *PostgresStore) AuditAppendErr(e *AuditEvent) error {
 func (s *PostgresStore) auditListLocked(tenantID string, limit int) []*AuditEvent {
 	// Same query as AuditList; split out so AuditAppendErr can reuse
 	// it while holding auditMu (AuditList itself does not lock).
+	return s.auditListWith(s.q, tenantID, limit)
+}
+
+// auditListWith runs the audit list query against the given querier
+// — the pool, or a transaction (AuditAppendErr reads the chain head
+// inside its tx, v1.1).
+func (s *PostgresStore) auditListWith(q RowQuerier, tenantID string, limit int) []*AuditEvent {
 	if limit <= 0 {
 		limit = 100
 	}
 	var rows []map[string]any
 	var err error
 	if tenantID == "" {
-		rows, err = s.q.Query(s.ctx(), `SELECT id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail, chain_seq, prev_hash, hash, permission_set, token_expires_at, approver, arguments, data_classification FROM audit ORDER BY seq DESC LIMIT $1`, limit)
+		rows, err = q.Query(s.ctx(), `SELECT id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail, chain_seq, prev_hash, hash, permission_set, token_expires_at, approver, arguments, data_classification FROM audit ORDER BY seq DESC LIMIT $1`, limit)
 	} else {
-		rows, err = s.q.Query(s.ctx(), `SELECT id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail, chain_seq, prev_hash, hash, permission_set, token_expires_at, approver, arguments, data_classification FROM audit WHERE tenant_id=$1 ORDER BY seq DESC LIMIT $2`, tenantID, limit)
+		rows, err = q.Query(s.ctx(), `SELECT id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail, chain_seq, prev_hash, hash, permission_set, token_expires_at, approver, arguments, data_classification FROM audit WHERE tenant_id=$1 ORDER BY seq DESC LIMIT $2`, tenantID, limit)
 	}
 	if err != nil {
 		return nil

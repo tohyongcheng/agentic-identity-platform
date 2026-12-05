@@ -196,8 +196,9 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   `GET /.well-known/agent-card.json?agent_id=…`, verified
   (signature, issuer, expiry) before serving. Key from
   `AIP_CARD_SIGNING_KEY` (base64 32-byte seed); ephemeral without
-  it. Registry is in-memory in v0.5b — tools/cards do not survive
-  a restart; Postgres persistence is a follow-up.
+  it. Registry is Postgres-backed in v1.1 (server mode) — tools and
+  cards survive a restart, and card revocation is durable; see
+  `docs/tool-registry.md`.
 - MCP gateway (`POST /mcp`: initialize, ping, tools/list,
   tools/call) and A2A gateway (`POST /a2a`: message/send only).
   See `docs/mcp-a2a.md`.
@@ -207,10 +208,10 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
 - HA fail-closed: Postgres advisory lock per tenant for audit-chain
   appends (live-tested: two stores, 20 concurrent appends, all
   landed); Helm PDB, liveness/readiness probes, resource limits,
-  anti-affinity, rolling update. See `docs/ha.md`. Known gap:
-  idempotency store and quota counters are per-replica; a shared
-  store/counter is v1.1. No live multi-replica K8s test yet (no
-  cluster in the dev VM).
+  anti-affinity, rolling update. See `docs/ha.md`. Known gap at
+  v1.0: idempotency store and quota counters were per-replica —
+  fixed in v1.1 (shared Postgres stores). No live multi-replica
+  K8s test yet (no cluster in the dev VM).
 - In-process TLS (`AIP_TLS_CERT` / `AIP_TLS_KEY`, min TLS 1.2,
   half-config is a startup fatal); behind-a-proxy mode remains the
   default. See `docs/tls.md`.
@@ -226,11 +227,41 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   landed earlier as v0.4d / v0.4c; Secure Enclave / TPM-backed
   local keys are still open.
 
-## v1.1 (next)
+## v1.1 — done 2026-12-05
 
-- Shared idempotency store + shared quota counter (Postgres/Redis)
-  so multi-replica ceilings are exact, not replicas × cap.
+- Shared idempotency store + shared daily quota counters in
+  Postgres (`idempotency_keys`, `daily_quotas`) — multi-replica
+  ceilings are exact, not replicas × cap; idempotency replays
+  byte-identically across replicas. In-memory backends remain for
+  local mode. See `docs/ha.md`, `docs/api.md`.
+- Audit chain-head read inside the tx in `AuditAppendErr`
+  (advisory lock first, then head + anchor read in the tx).
+  Live-tested: `TestAuditAdvisoryLockLive` still green.
+- Registry Postgres persistence (`registry_tools`,
+  `registry_cards`): tools and Agent Cards survive a restart;
+  card revocation list via `POST /v1/agents/{id}/card/revoke`,
+  durable, re-issue clears it. See `docs/tool-registry.md`.
+- SSF/CAEP: retry/backoff outbox for down receivers
+  (`signal_outbox`, 10s retry loop, 1s doubling to 60s, 10
+  attempts then dead-letter) + persistent `jti` replay store
+  (`signal_replay`, 24h TTL). See `docs/revocation.md`.
+- SLSA provenance generator + cosign image signing: new
+  `.github/workflows/release.yml` (tag `v*` → cross-compiled
+  binaries + SBOM + SLSA Level 3 provenance + signed container
+  image on ghcr.io); CI SBOM step is now fail-closed (missing or
+  empty SBOM fails the build). The release workflow runs for the
+  first time on the v1.1.0 tag push — it has not run in this VM.
+  See `docs/release.md`.
+- Per-hop attestation for chain hops (`VerifyAttested`): each hop's
+  registered SPIFFE ID is checked through the attestor; a hop that
+  cannot be attested is refused. Same-host only with the SPIRE
+  Workload API — cross-host hop attestation needs a SPIRE
+  server-side query (follow-up). See `docs/chain.md`.
+
+## v1.2 (next)
+
 - Live multi-replica Kubernetes test (kill one pod, verify chain).
-- SLSA provenance generator + cosign image signing.
 - `helm template` / `helm lint` in CI.
 - Provider-side token revocation on revoke; full Cedar engine option.
+- Single-statement quota reserve (no check-then-record overrun at
+  the boundary); cross-host hop attestation via SPIRE server query.

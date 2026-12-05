@@ -29,9 +29,14 @@ or lease. Only 200s are stored; step-up 202s and errors are never
 replayed. Keys live 24h; the store caps at 10,000 entries (oldest
 evicted first).
 
-**Limit, stated plainly:** the store is in-process memory, so a
-retry that lands on a *different* replica mints again. A shared
-(Postgres/Redis) store is a v1.1 item (see `docs/ha.md`).
+**Shared store (v1.1):** with `DATABASE_URL` set, the store is
+Postgres (`idempotency_keys`, first-writer-wins, 24h TTL, expired
+rows pruned on write) and a retry that lands on a *different*
+replica replays byte-identically instead of minting again. In
+local mode (no Postgres) the store is still in-process memory
+(10,000-entry cap, oldest evicted first). A Postgres backend
+error is fail-open on replay only: the call proceeds and mints
+normally (see `docs/ha.md`).
 
 ## New resources (v1.0)
 
@@ -57,10 +62,13 @@ retry that lands on a *different* replica mints again. A shared
   stepped-up calls never consume quota. A resumed (approved)
   step-up call is still quota-checked — an approval is not a quota
   exemption.
-- Quota counters are in-process (see `docs/ha.md` for the
-  per-replica ceiling) and reset at UTC midnight; a restart resets
-  the day's counts (fail-open on quota only — every other decision
-  still fails closed).
+- Quota counters are shared in Postgres in server mode
+  (`daily_quotas`, see `docs/ha.md`) and reset at UTC midnight;
+  in local mode they are in-process and a restart resets the day's
+  counts (fail-open on quota only — every other decision still
+  fails closed). The check-then-record race can overrun a quota by
+  at most the number of exchanges in flight at the boundary; a
+  single-statement reserve is a v1.2 item.
 
 ## CLI
 

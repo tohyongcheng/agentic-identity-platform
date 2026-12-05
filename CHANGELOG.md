@@ -5,6 +5,46 @@ Keep-a-Changelog style. Dates are in Asia/Singapore.
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-05
+
+### Added
+- Shared idempotency store + shared daily quota counters in
+  Postgres (`idempotency_keys`, `daily_quotas`): multi-replica
+  ceilings are exact, not replicas × cap; a retry on another
+  replica replays byte-identically. In-memory backends remain for
+  local mode. See `docs/ha.md`, `docs/api.md`.
+- Registry Postgres persistence (`registry_tools`,
+  `registry_cards`): tools and Agent Cards survive a restart in
+  server mode (cards need a fixed `AIP_CARD_SIGNING_KEY` to
+  verify after restart — an ephemeral key refuses them, as
+  before); card revocation list via
+  `POST /v1/agents/{id}/card/revoke` (durable; re-issuing clears
+  it). See `docs/tool-registry.md`.
+- SSF/CAEP retry/backoff outbox (`signal_outbox`, 10s retry loop,
+  1s doubling to 60s, 10 attempts then dead-letter) + persistent
+  `jti` replay store (`signal_replay`, 24h TTL). See
+  `docs/revocation.md`.
+- SLSA provenance generator + cosign image signing: new
+  `.github/workflows/release.yml` (tag `v*` → cross-compiled
+  binaries + SBOM + SLSA Level 3 provenance + signed container
+  image on ghcr.io). CI SBOM step is now fail-closed. See
+  `docs/release.md`.
+- Per-hop attestation for chain hops (`VerifyAttested`): each
+  hop's registered SPIFFE ID is checked through the attestor;
+  unattested or expired-SVID hops are refused. Same-host only
+  with the SPIRE Workload API. See `docs/chain.md`.
+
+### Changed
+- `AuditAppendErr` now reads the audit chain head and the
+  retention anchor inside the transaction (advisory lock first);
+  previously the head read went through the pool.
+- Version 1.1.0 (`internal/observability.Version`, Helm chart,
+  `openapi.yaml`, README).
+
+### Fixed
+- `openapi.yaml` now documents `POST /v1/agents/{id}/card/revoke`
+  (63 paths).
+
 ## [1.0.0] — 2026-12-05
 
 ### Added

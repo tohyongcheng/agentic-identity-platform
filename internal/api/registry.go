@@ -143,6 +143,32 @@ func (s *Server) issueAgentCard(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, signed)
 }
 
+// revokeAgentCard revokes an agent's signed card (v1.1): the
+// card never verifies again, and the revocation is durable.
+// Tenant Admin / SecOps / the agent owner only.
+func (s *Server) revokeAgentCard(w http.ResponseWriter, r *http.Request) {
+	u := s.requireRole(w, r, store.RoleTenantAdmin, store.RoleSecOps, store.RoleAgentOwner)
+	if u == nil || !s.requireRegistry(w) {
+		return
+	}
+	agentID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/agents/"), "/card/revoke")
+	agent, ok := s.DB.Agent(agentID)
+	if !ok || agent.TenantID != u.TenantID {
+		writeErr(w, 404, "agent_not_found", "no such agent")
+		return
+	}
+	if u.Role == store.RoleAgentOwner && agent.OwnerUserID != u.ID {
+		writeErr(w, 403, "forbidden", "only the agent owner may revoke its card")
+		return
+	}
+	if err := s.Registry.RevokeCard(agentID, u.TenantID); err != nil {
+		writeErr(w, 404, "card_not_found", err.Error())
+		return
+	}
+	s.audit(u, u.TenantID, "agent_card_revoke", "allow", agentID)
+	writeJSON(w, 200, map[string]any{"ok": true, "agent_id": agentID})
+}
+
 func (s *Server) getAgentCard(w http.ResponseWriter, r *http.Request) {
 	u := s.requireAuth(w, r)
 	if u == nil || !s.requireRegistry(w) {
@@ -380,6 +406,14 @@ func (s *Server) registerRegistryRoutes(mux *http.ServeMux) {
 		}
 	})
 	mux.HandleFunc("/v1/agents/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/card/revoke") {
+			if r.Method == http.MethodPost {
+				s.revokeAgentCard(w, r)
+			} else {
+				writeErr(w, 405, "method_not_allowed", "use POST to revoke a card")
+			}
+			return
+		}
 		if !strings.HasSuffix(r.URL.Path, "/card") {
 			writeErr(w, 404, "not_found", "unknown agent sub-resource")
 			return
