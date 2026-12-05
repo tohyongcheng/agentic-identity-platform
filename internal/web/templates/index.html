@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agentic Identity Platform — v0.1</title>
+<link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<header><h1>Agentic Identity Platform <span class="tag">v0.1.0</span></h1>
+<p class="sub">Workload identity · Delegation · Credential broker · Policy gateway — self-hosted</p>
+<div id="auth"><span id="who">Not logged in</span>
+<input id="email" placeholder="admin@acme.example" value="admin@acme.example">
+<button onclick="devLogin()">Dev login</button>
+<button onclick="logout()">Logout</button>
+<span id="mode"></span></div></header>
+<nav>
+<button class="tab active" onclick="show('platform')">Platform controls</button>
+<button class="tab" onclick="show('user')">User controls</button>
+<button class="tab" onclick="show('demo')">Demo: exchange &amp; gateway</button>
+</nav>
+<main>
+<section id="platform" class="pane">
+<h2>Platform controls</h2>
+<p>Tenants, policies, agent registry, audit log and revocation centre. Roles: Tenant Admin / SecOps / Team Admin.</p>
+<div class="grid">
+<div class="card"><h3>Tenants</h3><div id="tenants"></div>
+<input id="tn-name" placeholder="New tenant name"><button onclick="createTenant()">Create tenant</button></div>
+<div class="card"><h3>Policies</h3><div id="policies"></div>
+<input id="pol-tool" placeholder="tool e.g. http.fetch"><input id="pol-host" placeholder="allowed host e.g. api.github.com">
+<button onclick="createPolicy()">Create policy (allow tool+host)</button></div>
+<div class="card"><h3>Agents</h3><div id="agents"></div></div>
+<div class="card"><h3>Revocation centre</h3>
+<select id="rev-kind"><option>grant</option><option>session</option><option>agent</option><option>user</option></select>
+<input id="rev-id" placeholder="id to revoke"><input id="rev-reason" placeholder="reason">
+<button onclick="revoke()">Revoke</button><p id="rev-out"></p></div>
+</div>
+<h3>Audit log</h3><button onclick="loadAudit()">Refresh audit</button><pre id="audit"></pre>
+</section>
+<section id="user" class="pane hidden">
+<h2>User controls</h2>
+<p>My grants, my consents, connected accounts, per-agent permissions and my activity.</p>
+<div class="grid">
+<div class="card"><h3>My grants</h3><div id="grants"></div>
+<select id="grant-agent"></select>
+<input id="grant-ps" placeholder="permission set e.g. Read GitHub issues">
+<input id="grant-svc" placeholder="service e.g. api.github.com">
+<button onclick="createGrant()">Create grant (90 days)</button></div>
+<div class="card"><h3>Connected accounts</h3><div id="conns"></div>
+<select id="conn-prov"><option>demo</option><option>github</option><option>google</option><option>slack</option></select>
+<input id="conn-rt" placeholder="refresh token (demo: any value — stored encrypted, never returned)">
+<button onclick="createConn()">Connect account</button>
+<p><small>Refresh tokens are envelope-encrypted in the vault and never returned by the API. Demo provider mints clearly-labelled <code>demo_at_…</code> tokens.</small></p></div>
+<div class="card"><h3>My activity</h3><pre id="my-activity"></pre></div>
+</div>
+</section>
+<section id="demo" class="pane hidden">
+<h2>Demo: token exchange &amp; gateway call</h2>
+<p>Uses the seeded demo grant. The agent only ever sees a placeholder; the gateway injects the minted token upstream and redacts it from the response.</p>
+<label>Grant ID <input id="ex-grant" style="width:320px"></label>
+<label>Audience <input id="ex-aud" value="api.github.com"></label>
+<label>Tool <input id="ex-tool" value="http.fetch"></label>
+<label>Upstream URL <input id="ex-url" value="https://httpbin.org/get" style="width:320px"></label>
+<button onclick="doExchange()">1. Exchange (POST /v1/exchange)</button>
+<button onclick="doGateway()">2. Gateway call (POST /v1/gateway/call)</button>
+<pre id="demo-out"></pre>
+<h3>Sandbox adapters</h3><div id="adapters"></div>
+<button onclick="sandboxCreate()">Create local sandbox session</button>
+<pre id="sb-out"></pre>
+</section>
+</main>
+<script src="/static/app.js"></script>
+</body></html>

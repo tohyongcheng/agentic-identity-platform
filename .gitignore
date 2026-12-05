@@ -1,0 +1,15 @@
+# Local state, secrets and credentials — NEVER commit these.
+/data/
+/tmp/
+*.env
+.env
+.env.*
+!/.env.example
+*.key
+*.pem
+master.key.enc
+state.json
+/aip-server
+/aipd
+*.log
+.DS_Store

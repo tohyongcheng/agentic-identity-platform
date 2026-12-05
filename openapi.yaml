@@ -1,0 +1,139 @@
+openapi: 3.1.0
+info:
+  title: Agentic Identity Platform API
+  version: 0.1.0
+  description: |
+    Provider-agnostic agentic identity security. Token exchange (RFC 8693-style),
+    machine-secret minting, cascading revocation, multi-tenancy, policy and
+    gateway proxy. Demo provider mints clearly-labelled demo_at_* tokens.
+    Refresh tokens are never returned by any endpoint.
+servers:
+  - url: http://localhost:8080
+paths:
+  /healthz:
+    get:
+      summary: Health check
+      responses: {"200": {description: ok}}
+  /v1/local/status:
+    get:
+      summary: Local/laptop mode status (keychain backend, team server)
+      responses: {"200": {description: ok}}
+  /v1/exchange:
+    post:
+      summary: Exchange a grant for a short-lived, audience-bound access token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [grant_id, audience]
+              properties:
+                agent_id: {type: string}
+                session_id: {type: string}
+                grant_id: {type: string}
+                audience: {type: string, example: api.github.com}
+                requested_permission_set: {type: string}
+                act_chain: {type: array, items: {type: string}}
+                tool: {type: string, example: http.fetch}
+      responses:
+        "200":
+          description: Minted token (to the gateway only)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  access_token: {type: string}
+                  token_type: {type: string, example: Bearer}
+                  expires_in: {type: integer, example: 300}
+                  audience: {type: string}
+                  provider: {type: string}
+                  demo: {type: boolean, description: "true when the demo provider minted this token"}
+        "403": {description: "Denied: grant_revoked | grant_expired | audience_not_granted | scope_exceeds_grant | policy_denied"}
+  /v1/mint:
+    post:
+      summary: Mint a short-lived dynamic machine secret (lease, shown once)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tenant_id, agent_id, kind]
+              properties:
+                tenant_id: {type: string}
+                agent_id: {type: string}
+                kind: {type: string, example: aws-sts}
+                ttl_seconds: {type: integer, example: 900}
+      responses: {"200": {description: lease with value shown once}}
+  /v1/revoke:
+    post:
+      summary: Cascading revocation (grant | session | agent | user)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, id]
+              properties:
+                kind: {type: string, enum: [grant, session, agent, user]}
+                id: {type: string}
+                reason: {type: string}
+      responses: {"200": {description: "{revoked: <count affected>}"}}
+  /v1/gateway/call:
+    post:
+      summary: Gateway proxy call — policy check, exchange, inject token, redact response
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [grant_id, audience, url]
+              properties:
+                grant_id: {type: string}
+                agent_id: {type: string}
+                session_id: {type: string}
+                audience: {type: string}
+                method: {type: string, example: GET}
+                url: {type: string}
+                tool: {type: string}
+                placeholder: {type: string, example: oa_cred_demo_xxx}
+      responses: {"200": {description: "{status, body (token redacted), demo}"}}
+  /v1/tenants:
+    get: {summary: List tenants, responses: {"200": {description: ok}}}
+    post: {summary: Create tenant (Tenant Admin / SecOps), responses: {"201": {description: created}}}
+  /v1/teams:
+    get: {summary: List teams, responses: {"200": {description: ok}}}
+    post: {summary: Create team, responses: {"201": {description: created}}}
+  /v1/agents:
+    get: {summary: List agents, responses: {"200": {description: ok}}}
+  /v1/grants:
+    get: {summary: List grants (users see only their own), responses: {"200": {description: ok}}}
+    post: {summary: Create grant, responses: {"201": {description: created}}}
+  /v1/connections:
+    get: {summary: List connections (refresh tokens never exposed), responses: {"200": {description: ok}}}
+    post: {summary: Connect account (refresh token stored encrypted), responses: {"201": {description: created}}}
+  /v1/policies:
+    get: {summary: List policies, responses: {"200": {description: ok}}}
+    post: {summary: Create policy, responses: {"201": {description: created}}}
+  /v1/audit:
+    get: {summary: Audit log (newest first), responses: {"200": {description: ok}}}
+  /v1/adapters:
+    get: {summary: Sandbox adapter capability profiles, responses: {"200": {description: ok}}}
+  /v1/sandbox/create:
+    post: {summary: Create a sandbox session via an adapter, responses: {"201": {description: created}, "502": {description: adapter not configured / failed}}}
+  /v1/sandbox/{session_id}:
+    delete: {summary: Destroy a sandbox session, responses: {"200": {description: ok}}}
+  /auth/dev-login:
+    post: {summary: "Dev login (only when AIP_DEV_LOGIN=true)", responses: {"200": {description: ok}, "403": {description: dev login disabled}}}
+  /auth/login:
+    get: {summary: OIDC login redirect (?provider=entra|okta|google|generic), responses: {"302": {description: redirect to IdP}}}
+  /auth/callback:
+    get: {summary: OIDC callback, responses: {"302": {description: redirect to /ui}}}
+  /v1/me:
+    get: {summary: Current user, responses: {"200": {description: ok}}}
+  /scim/v2/Users:
+    get: {summary: "SCIM — NOT implemented in v0.1 (501)", responses: {"501": {description: scim_not_implemented}}}

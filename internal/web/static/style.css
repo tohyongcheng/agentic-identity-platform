@@ -1,0 +1,15 @@
+body{font-family:system-ui,-apple-system,sans-serif;margin:0;color:#111;background:#f7f7f5}
+header{padding:16px 24px;background:#111;color:#fff}
+header h1{margin:0;font-size:20px}.tag{background:#2f6fed;border-radius:4px;padding:2px 6px;font-size:12px}
+.sub{color:#bbb;margin:4px 0 8px}
+nav{display:flex;gap:8px;padding:12px 24px;background:#fff;border-bottom:1px solid #ddd}
+.tab{padding:8px 14px;border:1px solid #ccc;background:#fff;border-radius:6px;cursor:pointer}
+.tab.active{background:#111;color:#fff}
+main{padding:16px 24px}
+.hidden{display:none}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}
+.card{background:#fff;border:1px solid #ddd;border-radius:8px;padding:12px}
+input,select{margin:4px 0;padding:6px;width:100%;box-sizing:border-box}
+button{padding:7px 12px;border-radius:6px;border:1px solid #111;background:#111;color:#fff;cursor:pointer;margin:4px 0}
+pre{background:#111;color:#d6ffd6;padding:12px;border-radius:8px;overflow:auto;max-height:400px}
+code{background:#eee;padding:1px 4px;border-radius:3px}

@@ -1,0 +1,253 @@
+// Package broker implements RFC 8693-style token exchange, machine-secret
+// minting and cascading revocation (spec §6, §8). The broker is the ONLY
+// component that can read a stored refresh token, and it never returns one.
+package broker
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/vault"
+)
+
+// Provider mints a real downstream access token from a refresh token.
+// The DemoProvider is clearly labelled and used when no real provider is
+// connected. Real providers (GitHub/Google/Slack) implement this interface.
+type Provider interface {
+	Name() string
+	// Mint exchanges a refresh token for a short-lived access token.
+	// Returning ("", error) means the provider is not connected/configured.
+	Mint(refreshToken string, scopes []string, audience string) (accessToken string, expiresIn int, err error)
+}
+
+type DemoProvider struct{}
+
+func (DemoProvider) Name() string { return "demo" }
+func (DemoProvider) Mint(_ string, _ []string, audience string) (string, int, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", 0, err
+	}
+	// DEMO token: clearly namespaced, never a real provider token.
+	return "demo_at_" + audience + "_" + hex.EncodeToString(b), 300, nil
+}
+
+type Broker struct {
+	DB        *store.DB
+	Vault     *vault.Vault
+	Providers map[string]Provider
+	Policies  func(tenantID string) []*store.Policy
+	Now       func() time.Time
+}
+
+func (b *Broker) now() time.Time {
+	if b.Now != nil {
+		return b.Now()
+	}
+	return time.Now()
+}
+
+type ExchangeRequest struct {
+	AgentID                string   `json:"agent_id"`
+	SessionID              string   `json:"session_id"`
+	GrantID                string   `json:"grant_id"`
+	Audience               string   `json:"audience"`
+	RequestedPermissionSet string   `json:"requested_permission_set"`
+	ActChain               []string `json:"act_chain"`
+	Tool                   string   `json:"tool"`
+}
+
+type ExchangeResult struct {
+	AccessToken string   `json:"access_token"`
+	TokenType   string   `json:"token_type"`
+	ExpiresIn   int      `json:"expires_in"`
+	Audience    string   `json:"audience"`
+	Obligations []string `json:"obligations,omitempty"`
+	Provider    string   `json:"provider"`
+	Demo        bool     `json:"demo"` // true when the demo provider minted this token
+}
+
+var (
+	ErrGrantRevoked   = errors.New("grant_revoked")
+	ErrGrantExpired   = errors.New("grant_expired")
+	ErrGrantNotFound  = errors.New("grant_not_found")
+	ErrAgentSuspended = errors.New("agent_suspended")
+	ErrAudience       = errors.New("audience_not_granted")
+	ErrScope          = errors.New("scope_exceeds_grant")
+	ErrPolicyDeny     = errors.New("policy_denied")
+)
+
+// Exchange validates grant + policy, then mints a short-lived,
+// audience-bound token to the gateway only (never to the agent directly
+// in production use — the gateway is the caller here).
+func (b *Broker) Exchange(req ExchangeRequest) (*ExchangeResult, error) {
+	now := b.now()
+	grant, ok := b.DB.Grants[req.GrantID]
+	if !ok {
+		return nil, ErrGrantNotFound
+	}
+	if grant.Revoked {
+		b.audit(grant, req, "exchange", "deny", "grant_revoked")
+		return nil, ErrGrantRevoked
+	}
+	if now.After(grant.ExpiresAt) {
+		b.audit(grant, req, "exchange", "deny", "grant_expired")
+		return nil, ErrGrantExpired
+	}
+	if len(req.ActChain) > 3 {
+		return nil, errors.New("delegation depth exceeds maximum (3)")
+	}
+	agent, ok := b.DB.Agents[grant.AgentID]
+	if !ok || agent.Suspended {
+		return nil, ErrAgentSuspended
+	}
+	// Audience must be in the grant's services (RFC 8707 binding).
+	audOK := false
+	for _, s := range grant.Services {
+		if s == req.Audience {
+			audOK = true
+		}
+	}
+	if !audOK {
+		b.audit(grant, req, "exchange", "deny", "audience_not_granted")
+		return nil, ErrAudience
+	}
+	// Scope: requested permission set must not exceed the grant.
+	if req.RequestedPermissionSet != "" && req.RequestedPermissionSet != grant.PermissionSet {
+		return nil, ErrScope
+	}
+	// Policy decision per call (fail closed).
+	sess := b.DB.Sessions[req.SessionID]
+	callCount := 0
+	if sess != nil {
+		callCount = sess.CallCount
+	}
+	tool := req.Tool
+	if tool == "" {
+		tool = "http.fetch"
+	}
+	dec := policy.Evaluate(b.Policies(grant.TenantID), policy.Request{
+		AgentID: grant.AgentID, SessionID: req.SessionID, TenantID: grant.TenantID,
+		GrantID: grant.ID, Tool: tool, Destination: req.Audience, CallCount: callCount,
+	})
+	if dec.Decision != policy.Allow {
+		b.audit(grant, req, "exchange", "deny", "policy: "+dec.Reason)
+		return nil, fmt.Errorf("%w: %s", ErrPolicyDeny, dec.Reason)
+	}
+	// Find the user's connection for this audience's provider.
+	// v0.1: the demo connection is used when the provider is "demo".
+	// Real providers: look up the connection by provider name derived from audience.
+	providerName := "demo"
+	var conn *store.Connection
+	for _, c := range b.DB.Connections {
+		if c.UserID == grant.UserID && c.TenantID == grant.TenantID {
+			conn = c
+			providerName = c.Provider
+			break
+		}
+	}
+	prov, ok := b.Providers[providerName]
+	if !ok {
+		prov = DemoProvider{}
+		providerName = "demo"
+	}
+	var refresh string
+	if conn != nil && conn.EncryptedRefresh != "" {
+		var err error
+		refresh, err = b.Vault.DecryptRefresh(conn.TenantID, conn.EncryptedRefresh)
+		if err != nil {
+			return nil, fmt.Errorf("vault decrypt failed: %w", err)
+		}
+	}
+	token, expiresIn, err := prov.Mint(refresh, grant.Permissions, req.Audience)
+	if err != nil {
+		return nil, fmt.Errorf("provider %s mint failed: %w", providerName, err)
+	}
+	if sess != nil {
+		sess.CallCount++
+	}
+	b.audit(grant, req, "exchange", "allow", "provider="+providerName+" audience="+req.Audience)
+	return &ExchangeResult{
+		AccessToken: token, TokenType: "Bearer", ExpiresIn: expiresIn,
+		Audience: req.Audience, Provider: providerName, Demo: providerName == "demo",
+	}, nil
+}
+
+// MintLease creates a short-lived dynamic machine secret. The value is
+// returned once, at mint time, and is never persisted to disk.
+func (b *Broker) MintLease(tenantID, agentID, kind string, ttl time.Duration) (*store.Lease, error) {
+	raw := make([]byte, 24)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, err
+	}
+	l := &store.Lease{
+		ID:       fmt.Sprintf("lease_%s", hex.EncodeToString(raw[:8])),
+		TenantID: tenantID, AgentID: agentID, Kind: kind,
+		Value:     kind + "_" + hex.EncodeToString(raw),
+		ExpiresAt: b.now().Add(ttl),
+	}
+	b.DB.Leases[l.ID] = l
+	b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", b.now().UnixNano()), Timestamp: b.now(), TenantID: tenantID, Actor: agentID, Action: "mint", Decision: "allow", Detail: "machine lease kind=" + kind})
+	return l, nil
+}
+
+func (b *Broker) audit(g *store.Grant, req ExchangeRequest, action, decision, detail string) {
+	agent := ""
+	if a, ok := b.DB.Agents[g.AgentID]; ok {
+		agent = a.SPIFFEID
+	}
+	b.DB.AuditAppend(&store.AuditEvent{
+		ID: fmt.Sprintf("evt_%d", time.Now().UnixNano()), Timestamp: b.now(),
+		TenantID: g.TenantID, Actor: agent, Subject: g.UserID, ActChain: req.ActChain,
+		GrantID: g.ID, Action: action, Destination: req.Audience, Decision: decision, Detail: detail,
+	})
+}
+
+// Revoke cascades: grant | session | agent | user.
+func (b *Broker) Revoke(kind, id, reason string) (int, error) {
+	now := b.now()
+	n := 0
+	switch strings.ToLower(kind) {
+	case "grant":
+		if g, ok := b.DB.Grants[id]; ok && !g.Revoked {
+			g.Revoked = true
+			g.RevokedReason = reason
+			n++
+			b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", now.UnixNano()), Timestamp: now, TenantID: g.TenantID, Actor: "control-plane", GrantID: g.ID, Action: "revoke", Decision: "allow", Detail: "grant revoked: " + reason})
+		}
+	case "session":
+		if s, ok := b.DB.Sessions[id]; ok && !s.Revoked {
+			s.Revoked = true
+			n++
+		}
+	case "agent":
+		if a, ok := b.DB.Agents[id]; ok && !a.Suspended {
+			a.Suspended = true
+			n++
+			for _, g := range b.DB.Grants {
+				if g.AgentID == id && !g.Revoked {
+					g.Revoked = true
+					g.RevokedReason = reason
+					n++
+				}
+			}
+		}
+	case "user":
+		for _, g := range b.DB.Grants {
+			if g.UserID == id && !g.Revoked {
+				g.Revoked = true
+				g.RevokedReason = reason
+				n++
+			}
+		}
+	default:
+		return 0, errors.New("revoke kind must be grant|session|agent|user")
+	}
+	return n, nil
+}

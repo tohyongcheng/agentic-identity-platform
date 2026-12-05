@@ -1,0 +1,23 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-api
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels: {app: agentic-identity-platform}
+  template:
+    metadata:
+      labels: {app: agentic-identity-platform}
+    spec:
+      containers:
+        - name: api
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports: [{containerPort: 8080}]
+          env:
+            - name: AIP_MODE
+              value: {{ .Values.mode | quote }}
+            - name: AIP_DEV_LOGIN
+              value: {{ .Values.env.AIP_DEV_LOGIN | quote }}
+          # TODO (v0.2): AIP_MASTER_KEY from a KMS-backed Secret, liveness/readiness probes.

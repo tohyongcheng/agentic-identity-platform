@@ -1,0 +1,17 @@
+# Helm chart skeleton (v0.1). Values are placeholders — flesh out with
+# your image, ingress, KMS and Postgres settings before production use.
+replicaCount: 2
+image:
+  repository: ghcr.io/tohyongcheng/agentic-identity-platform
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+service:
+  type: ClusterIP
+  port: 8080
+mode: server
+env:
+  AIP_DEV_LOGIN: "false"
+ingress:
+  enabled: false
+postgres:
+  enabled: true

@@ -1,0 +1,226 @@
+// Command server runs the Agentic Identity Platform API + UI.
+// Modes:
+//
+//	server — team server / BYOC deployment (default). Binds 0.0.0.0:8080.
+//	local  — laptop mode (AIP_MODE=local or --mode=local). Binds
+//	         127.0.0.1:8080 only, personal tenant, local vault key from
+//	         the OS keychain where available. See docs/laptop.md.
+//
+// Env: AIP_ADDR, AIP_DATA_DIR, AIP_MASTER_KEY (hex 32B), AIP_DEV_LOGIN,
+// AIP_SESSION_SECRET, AIP_GATEWAY_KEY, AIP_TEAM_SERVER (local audit sync),
+// AIP_OIDC_ISSUER / AIP_OIDC_CLIENT_ID / AIP_OIDC_CLIENT_SECRET,
+// NORTHFLANK_API_URL, NORTHFLANK_EGRESS_PROXY_URL, NORTHFLANK_API_TOKEN.
+package main
+
+import (
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/tohyongcheng/agentic-identity-platform/internal/adapters"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/api"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/localkeychain"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/vault"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/web"
+)
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	mode := flag.String("mode", env("AIP_MODE", "server"), "server | local")
+	addr := flag.String("addr", env("AIP_ADDR", ""), "listen address (default :8080 server, 127.0.0.1:8080 local)")
+	dataDir := flag.String("data-dir", env("AIP_DATA_DIR", ""), "data directory")
+	flag.Parse()
+
+	if *mode != "server" && *mode != "local" {
+		log.Fatalf("invalid mode %q (server|local)", *mode)
+	}
+	if *dataDir == "" {
+		if *mode == "local" {
+			home, _ := os.UserHomeDir()
+			*dataDir = filepath.Join(home, ".aip", "data")
+		} else {
+			*dataDir = "./data"
+		}
+	}
+	if *addr == "" {
+		if *mode == "local" {
+			*addr = "127.0.0.1:8080"
+		} else {
+			*addr = ":8080"
+		}
+	}
+	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
+		log.Fatal(err)
+	}
+
+	// Vault key: in local mode prefer the OS keychain; in server mode use
+	// AIP_MASTER_KEY (KMS-backed in production — see docs).
+	var vlt *vault.Vault
+	var keychainStatus string
+	if *mode == "local" {
+		kc := localkeychain.New(*dataDir)
+		keychainStatus = kc.Status()
+		key, err := kc.GetOrCreateMasterKey()
+		if err != nil {
+			log.Fatalf("local keychain: %v", err)
+		}
+		// Convert to hex for vault.New.
+		hexKey := fmt.Sprintf("%x", key)
+		vlt, err = vault.New(hexKey)
+		if err != nil {
+			log.Fatal(err)
+		}
+	} else {
+		var err error
+		vlt, err = vault.New(os.Getenv("AIP_MASTER_KEY"))
+		if err != nil {
+			log.Printf("vault: %v", err) // ephemeral dev key warning; still starts
+			vlt, _ = vault.New("")
+		}
+		keychainStatus = "n/a (server mode — use KMS/HSM, see docs)"
+	}
+
+	db := store.New(filepath.Join(*dataDir, "state.json"))
+	if err := db.Load(); err != nil {
+		log.Fatal(err)
+	}
+	seed(db)
+	// Encrypt the seeded demo connection's refresh token with the real vault,
+	// so the demo exchange exercises the full decrypt path.
+	if c, ok := db.Connections["con_demo"]; ok && c.EncryptedRefresh == "" {
+		if enc, err := vlt.EncryptRefresh(c.TenantID, "demo-refresh-token"); err == nil {
+			c.EncryptedRefresh = enc
+			c.KeyID = vlt.KeyID()
+		}
+	}
+	_ = db.Save()
+
+	br := &broker.Broker{
+		DB: db, Vault: vlt,
+		Providers: map[string]broker.Provider{"demo": broker.DemoProvider{}},
+		Policies: func(tenantID string) []*store.Policy {
+			var out []*store.Policy
+			for _, p := range db.Policies {
+				if p.TenantID == tenantID {
+					out = append(out, p)
+				}
+			}
+			return out
+		},
+	}
+
+	providers := map[string]*auth.Provider{}
+	if iss := os.Getenv("AIP_OIDC_ISSUER"); iss != "" {
+		p := &auth.Provider{
+			Name: "generic", Issuer: iss,
+			ClientID:     os.Getenv("AIP_OIDC_CLIENT_ID"),
+			ClientSecret: os.Getenv("AIP_OIDC_CLIENT_SECRET"),
+			RedirectURL:  env("AIP_OIDC_REDIRECT_URL", "http://localhost:8080/auth/callback"),
+		}
+		if err := p.Discover(); err != nil {
+			log.Printf("OIDC discovery failed for %s: %v (OIDC login disabled)", iss, err)
+		} else {
+			providers["generic"] = p
+			providers["entra"] = p
+			providers["okta"] = p
+			providers["google"] = p
+			log.Printf("OIDC provider configured: %s", iss)
+		}
+	}
+
+	srv := &api.Server{
+		DB: db, Vault: vlt, Broker: br,
+		Sessions: auth.NewSessionManager(os.Getenv("AIP_SESSION_SECRET")),
+		Adapters: adapters.NewRegistry(
+			adapters.NewLocalAdapter(filepath.Join(*dataDir, "sandboxes")),
+			adapters.NewNorthflankFromEnv(),
+		),
+		Providers:       providers,
+		DevLoginEnabled: env("AIP_DEV_LOGIN", "true") == "true",
+		Mode:            *mode,
+		TeamServer:      os.Getenv("AIP_TEAM_SERVER"),
+		GatewayKey:      os.Getenv("AIP_GATEWAY_KEY"),
+		KeychainStatus:  keychainStatus,
+	}
+
+	mux := http.NewServeMux()
+	srv.Routes(mux)
+	// UI + static assets (same API, same UI, local or server).
+	mux.Handle("/ui", web.Handler())
+	mux.Handle("/static/", web.Handler())
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/ui", http.StatusFound)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	// OpenAPI spec.
+	mux.HandleFunc("/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
+		b, err := os.ReadFile("openapi.yaml")
+		if err != nil {
+			http.Error(w, "openapi.yaml not found (run from repo root)", 500)
+			return
+		}
+		w.Header().Set("Content-Type", "application/yaml")
+		w.Write(b)
+	})
+	// Save state on every mutation is expensive; save every 30s.
+	go func() {
+		for range time.Tick(30 * time.Second) {
+			_ = db.Save()
+		}
+	}()
+
+	log.Printf("agentic-identity-platform v0.1.0 mode=%s addr=%s data=%s keychain=%s", *mode, *addr, *dataDir, keychainStatus)
+	if *mode == "local" {
+		log.Printf("LOCAL MODE: bound to localhost only. Laptop is a trusted device, not a sandbox host — see docs/laptop.md")
+	}
+	log.Fatal(http.ListenAndServe(*addr, mux))
+}
+
+// seed creates the demo tenant/team/users/agent/grant/policy/connection
+// on first run only. Demo data is clearly labelled and deletable.
+func seed(db *store.DB) {
+	if len(db.Tenants) > 0 {
+		return
+	}
+	now := time.Now()
+	tnt := &store.Tenant{ID: "tnt_demo", Name: "Acme (demo)", Slug: "acme", CreatedAt: now}
+	db.Tenants[tnt.ID] = tnt
+	team := &store.Team{ID: "team_demo", TenantID: tnt.ID, Name: "Platform"}
+	db.Teams[team.ID] = team
+	admin := &store.User{ID: "usr_admin", TenantID: tnt.ID, TeamID: team.ID, Email: "admin@acme.example", Name: "Demo Admin", Role: store.RoleTenantAdmin}
+	user := &store.User{ID: "usr_user", TenantID: tnt.ID, TeamID: team.ID, Email: "user@acme.example", Name: "Demo User", Role: store.RoleUser}
+	db.Users[admin.ID] = admin
+	db.Users[user.ID] = user
+	agent := &store.Agent{ID: "agt_demo", TenantID: tnt.ID, TeamID: team.ID, Name: "code-reviewer",
+		SPIFFEID: "spiffe://acme.example/agents/code-reviewer", OwnerUserID: user.ID,
+		Capabilities: []string{"repo:read"}, CreatedAt: now}
+	db.Agents[agent.ID] = agent
+	// Demo connection: provider "demo", refresh token is a placeholder.
+	// The vault encrypts it; the demo provider ignores it and mints demo_at_*.
+	db.Connections["con_demo"] = &store.Connection{ID: "con_demo", TenantID: tnt.ID, UserID: user.ID,
+		Provider: "demo", Scopes: []string{"repo:read"}, CreatedAt: now}
+	db.Grants["grt_demo"] = &store.Grant{ID: "grt_demo", TenantID: tnt.ID, UserID: user.ID, AgentID: agent.ID,
+		PermissionSet: "Read GitHub issues", Permissions: []string{"repo:read"},
+		Services: []string{"api.github.com"}, ExpiresAt: now.AddDate(0, 0, 90), CreatedAt: now}
+	db.Policies["pol_demo"] = &store.Policy{ID: "pol_demo", TenantID: tnt.ID, Name: "demo-policy",
+		AllowedTools: []string{"http.fetch"}, AllowedHosts: []string{"api.github.com", "httpbin.org"},
+		HighImpactTools:    []string{"email.send", "money.spend", "repo.delete"},
+		MaxCallsPerSession: 100, Enabled: true}
+	db.Sessions["ses_demo"] = &store.Session{ID: "ses_demo", AgentID: agent.ID, TenantID: tnt.ID, UserID: user.ID, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+}

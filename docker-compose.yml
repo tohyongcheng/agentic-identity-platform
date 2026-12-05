@@ -1,0 +1,43 @@
+# Self-hosted deployment. Works on a developer laptop without Kubernetes:
+#   docker compose up --build
+# Then open http://localhost:8080/ui and dev-login as admin@acme.example.
+# Postgres is included for the v0.2 store migration; v0.1 uses the local
+# file store (see docs/roadmap.md) and does not require it.
+services:
+  api:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      AIP_MODE: ${AIP_MODE:-server}
+      AIP_DATA_DIR: /app/data
+      AIP_DEV_LOGIN: ${AIP_DEV_LOGIN:-true}
+      # Set a real 32-byte hex key in production. Ephemeral dev key otherwise.
+      AIP_MASTER_KEY: ${AIP_MASTER_KEY:-}
+      AIP_SESSION_SECRET: ${AIP_SESSION_SECRET:-change-me-dev-only}
+      AIP_OIDC_ISSUER: ${AIP_OIDC_ISSUER:-}
+      AIP_OIDC_CLIENT_ID: ${AIP_OIDC_CLIENT_ID:-}
+      AIP_OIDC_CLIENT_SECRET: ${AIP_OIDC_CLIENT_SECRET:-}
+      NORTHFLANK_API_URL: ${NORTHFLANK_API_URL:-}
+      NORTHFLANK_EGRESS_PROXY_URL: ${NORTHFLANK_EGRESS_PROXY_URL:-}
+    volumes:
+      - aip-data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: aip
+      POSTGRES_PASSWORD: aip-dev-only
+      POSTGRES_DB: aip
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aip"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+volumes:
+  aip-data:
+  pg-data:
