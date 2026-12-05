@@ -172,9 +172,278 @@ func (r *Registry) Profiles() []CapabilityProfile {
 	return out
 }
 
-// --- E2B ---
+// --- Modal ---
 //
-// E2BAdapter implements the E2B Firecracker-microVM pattern (spec §9):
+// ModalAdapter implements the Modal sandbox pattern (spec §9, v0.3):
+// gVisor-isolated sandboxes. Egress is controlled by the sandbox's
+// network configuration, not a proxy URL, so RouteEgress returns "".
+// Like the other adapters it does NOT claim a live integration:
+// without MODAL_API_KEY configured, every method returns a clear
+// "not configured" error. With it configured, Create records the
+// session; live sandbox creation via the Modal API is a documented
+// next step (see docs/adapters/modal-vercel-cloudflare-microsandbox.md).
+type ModalAdapter struct {
+	APIURL string
+	APIKey string // from env only, never logged
+}
+
+func NewModalFromEnv() *ModalAdapter {
+	u := os.Getenv("MODAL_API_URL")
+	if u == "" {
+		u = "https://api.modal.com"
+	}
+	return &ModalAdapter{APIURL: u, APIKey: os.Getenv("MODAL_API_KEY")}
+}
+
+func (a *ModalAdapter) Name() string { return "modal" }
+func (a *ModalAdapter) Profile() CapabilityProfile {
+	return CapabilityProfile{Runtime: "modal", Isolation: "gVisor-isolated sandbox per session",
+		EgressControl: "sandbox network configuration (no forced proxy)", Attestation: "weak (Modal sandbox metadata)",
+		Injection:  "placeholder via gateway (planned) — currently placeholder only",
+		BypassRisk: "must verify the sandbox cannot reach disallowed hosts directly — record in adapter profile"}
+}
+func (a *ModalAdapter) configured() bool { return a.APIKey != "" }
+func (a *ModalAdapter) Create(sessionID, tenantID, image string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("modal adapter not configured: set MODAL_API_KEY (see docs/adapters/modal-vercel-cloudflare-microsandbox.md)")
+	}
+	return fmt.Sprintf("modal://%s/sandboxes/%s", a.APIURL, sessionID), nil
+}
+func (a *ModalAdapter) Destroy(sessionID string) error {
+	if !a.configured() {
+		return errors.New("modal adapter not configured")
+	}
+	return nil
+}
+func (a *ModalAdapter) Attest(sessionID string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("modal adapter not configured")
+	}
+	return "modal: gVisor sandbox (attestation via Modal sandbox metadata — verify in production)", nil
+}
+func (a *ModalAdapter) InjectPlaceholder(sessionID, name, placeholder string) error {
+	if !a.configured() {
+		return errors.New("modal adapter not configured")
+	}
+	return nil
+}
+func (a *ModalAdapter) RouteEgress(sessionID string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("modal adapter not configured")
+	}
+	return "", nil
+}
+func (a *ModalAdapter) Observe(sessionID string) ([]string, error) {
+	if !a.configured() {
+		return nil, errors.New("modal adapter not configured")
+	}
+	return []string{"modal-sandbox:" + sessionID}, nil
+}
+
+// --- Vercel Sandbox ---
+//
+// VercelAdapter implements the Vercel Sandbox pattern (spec §9, v0.3):
+// Firecracker microVMs with a host-level firewall and credential
+// brokering via transform rules. RouteEgress returns "" — egress is
+// controlled by the Vercel firewall, not a proxy URL — and credential
+// injection via transform rules is planned, not yet called. Without
+// VERCEL_API_TOKEN, every method returns "not configured".
+type VercelAdapter struct {
+	APIURL string
+	APIKey string // from env only, never logged
+}
+
+func NewVercelFromEnv() *VercelAdapter {
+	u := os.Getenv("VERCEL_API_URL")
+	if u == "" {
+		u = "https://api.vercel.com"
+	}
+	return &VercelAdapter{APIURL: u, APIKey: os.Getenv("VERCEL_API_TOKEN")}
+}
+
+func (a *VercelAdapter) Name() string { return "vercel" }
+func (a *VercelAdapter) Profile() CapabilityProfile {
+	return CapabilityProfile{Runtime: "vercel-sandbox", Isolation: "Firecracker microVM per sandbox",
+		EgressControl: "host-level firewall (allow-all / deny-all / custom, runtime-updatable)", Attestation: "weak (Vercel sandbox metadata)",
+		Injection:  "placeholder via Vercel transform rules (planned) — currently placeholder only",
+		BypassRisk: "must verify the firewall cannot be bypassed from the sandbox — record in adapter profile"}
+}
+func (a *VercelAdapter) configured() bool { return a.APIKey != "" }
+func (a *VercelAdapter) Create(sessionID, tenantID, image string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("vercel adapter not configured: set VERCEL_API_TOKEN (see docs/adapters/modal-vercel-cloudflare-microsandbox.md)")
+	}
+	return fmt.Sprintf("vercel://%s/sandboxes/%s", a.APIURL, sessionID), nil
+}
+func (a *VercelAdapter) Destroy(sessionID string) error {
+	if !a.configured() {
+		return errors.New("vercel adapter not configured")
+	}
+	return nil
+}
+func (a *VercelAdapter) Attest(sessionID string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("vercel adapter not configured")
+	}
+	return "vercel: Firecracker microVM (attestation via Vercel sandbox metadata — verify in production)", nil
+}
+func (a *VercelAdapter) InjectPlaceholder(sessionID, name, placeholder string) error {
+	if !a.configured() {
+		return errors.New("vercel adapter not configured")
+	}
+	return nil
+}
+func (a *VercelAdapter) RouteEgress(sessionID string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("vercel adapter not configured")
+	}
+	return "", nil
+}
+func (a *VercelAdapter) Observe(sessionID string) ([]string, error) {
+	if !a.configured() {
+		return nil, errors.New("vercel adapter not configured")
+	}
+	return []string{"vercel-sandbox:" + sessionID}, nil
+}
+
+// --- Cloudflare Sandbox ---
+//
+// CloudflareAdapter implements the Cloudflare Sandbox pattern
+// (spec §9, v0.3): sandboxes whose outbound traffic passes through
+// Cloudflare Workers, where outbound handlers add credentials — the
+// sandbox never sees the token. RouteEgress returns "" (no proxy
+// URL; the Worker is the egress control). Without
+// CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID, every method
+// returns "not configured".
+type CloudflareAdapter struct {
+	APIURL    string
+	APIKey    string // from env only, never logged
+	AccountID string
+}
+
+func NewCloudflareFromEnv() *CloudflareAdapter {
+	u := os.Getenv("CLOUDFLARE_API_URL")
+	if u == "" {
+		u = "https://api.cloudflare.com/client/v4"
+	}
+	return &CloudflareAdapter{APIURL: u, APIKey: os.Getenv("CLOUDFLARE_API_TOKEN"), AccountID: os.Getenv("CLOUDFLARE_ACCOUNT_ID")}
+}
+
+func (a *CloudflareAdapter) Name() string { return "cloudflare" }
+func (a *CloudflareAdapter) Profile() CapabilityProfile {
+	return CapabilityProfile{Runtime: "cloudflare-sandbox", Isolation: "isolated sandbox per session (Workers runtime)",
+		EgressControl: "Workers outbound handlers add credentials; allowedHosts list", Attestation: "weak (Cloudflare sandbox metadata)",
+		Injection:  "placeholder via Workers outbound handler (planned) — currently placeholder only",
+		BypassRisk: "must verify allowedHosts cannot be bypassed from the sandbox — record in adapter profile"}
+}
+func (a *CloudflareAdapter) configured() bool { return a.APIKey != "" && a.AccountID != "" }
+func (a *CloudflareAdapter) Create(sessionID, tenantID, image string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("cloudflare adapter not configured: set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID (see docs/adapters/modal-vercel-cloudflare-microsandbox.md)")
+	}
+	return fmt.Sprintf("cloudflare://%s/accounts/%s/sandboxes/%s", a.APIURL, a.AccountID, sessionID), nil
+}
+func (a *CloudflareAdapter) Destroy(sessionID string) error {
+	if !a.configured() {
+		return errors.New("cloudflare adapter not configured")
+	}
+	return nil
+}
+func (a *CloudflareAdapter) Attest(sessionID string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("cloudflare adapter not configured")
+	}
+	return "cloudflare: sandbox (attestation via Cloudflare sandbox metadata — verify in production)", nil
+}
+func (a *CloudflareAdapter) InjectPlaceholder(sessionID, name, placeholder string) error {
+	if !a.configured() {
+		return errors.New("cloudflare adapter not configured")
+	}
+	return nil
+}
+func (a *CloudflareAdapter) RouteEgress(sessionID string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("cloudflare adapter not configured")
+	}
+	return "", nil
+}
+func (a *CloudflareAdapter) Observe(sessionID string) ([]string, error) {
+	if !a.configured() {
+		return nil, errors.New("cloudflare adapter not configured")
+	}
+	return []string{"cloudflare-sandbox:" + sessionID}, nil
+}
+
+// --- Microsandbox ---
+//
+// MicrosandboxAdapter implements the Microsandbox pattern (spec §9,
+// v0.3): an open-source, self-hostable sandbox (E2B-compatible API)
+// with local port forwarding. It is the only adapter in this file
+// that can run entirely on the operator's own infrastructure.
+// Without MICROSANDBOX_API_URL configured, every method returns
+// "not configured". RouteEgress returns
+// MICROSANDBOX_EGRESS_PROXY_URL when set, otherwise "".
+type MicrosandboxAdapter struct {
+	APIURL           string
+	APIKey           string // optional for self-hosted; from env only, never logged
+	OutboundProxyURL string
+}
+
+func NewMicrosandboxFromEnv() *MicrosandboxAdapter {
+	u := os.Getenv("MICROSANDBOX_API_URL")
+	if u == "" {
+		u = "http://localhost:5555"
+	}
+	return &MicrosandboxAdapter{APIURL: u, APIKey: os.Getenv("MICROSANDBOX_API_KEY"), OutboundProxyURL: os.Getenv("MICROSANDBOX_EGRESS_PROXY_URL")}
+}
+
+func (a *MicrosandboxAdapter) Name() string { return "microsandbox" }
+func (a *MicrosandboxAdapter) Profile() CapabilityProfile {
+	return CapabilityProfile{Runtime: "microsandbox", Isolation: "sandbox per session (self-hostable, E2B-compatible API)",
+		EgressControl: "egress proxy when configured + sandbox network rules", Attestation: "weak (Microsandbox sandbox metadata)",
+		Injection:  "placeholder via egress proxy (planned) — currently placeholder only",
+		BypassRisk: "must verify the egress proxy cannot be bypassed from the sandbox — record in adapter profile"}
+}
+func (a *MicrosandboxAdapter) configured() bool {
+	return os.Getenv("MICROSANDBOX_API_URL") != "" || a.APIKey != ""
+}
+func (a *MicrosandboxAdapter) Create(sessionID, tenantID, image string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("microsandbox adapter not configured: set MICROSANDBOX_API_URL (see docs/adapters/modal-vercel-cloudflare-microsandbox.md)")
+	}
+	return fmt.Sprintf("microsandbox://%s/sandboxes/%s", a.APIURL, sessionID), nil
+}
+func (a *MicrosandboxAdapter) Destroy(sessionID string) error {
+	if !a.configured() {
+		return errors.New("microsandbox adapter not configured")
+	}
+	return nil
+}
+func (a *MicrosandboxAdapter) Attest(sessionID string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("microsandbox adapter not configured")
+	}
+	return "microsandbox: sandbox (attestation via Microsandbox sandbox metadata — verify in production)", nil
+}
+func (a *MicrosandboxAdapter) InjectPlaceholder(sessionID, name, placeholder string) error {
+	if !a.configured() {
+		return errors.New("microsandbox adapter not configured")
+	}
+	return nil
+}
+func (a *MicrosandboxAdapter) RouteEgress(sessionID string) (string, error) {
+	if !a.configured() {
+		return "", errors.New("microsandbox adapter not configured")
+	}
+	return a.OutboundProxyURL, nil
+}
+func (a *MicrosandboxAdapter) Observe(sessionID string) ([]string, error) {
+	if !a.configured() {
+		return nil, errors.New("microsandbox adapter not configured")
+	}
+	return []string{"microsandbox:" + sessionID}, nil
+}
+
 // each sandbox is a microVM; egress is controlled by the sandbox's
 // network configuration, not by a proxy URL, so RouteEgress returns
 // "" (policy must narrow grants accordingly) and credentials are

@@ -15,22 +15,35 @@ import (
 
 	"github.com/tohyongcheng/agentic-identity-platform/internal/adapters"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/attest"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/auditsync"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/gateway"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/oauthproviders"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/scim"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/vault"
 )
 
 type Server struct {
-	DB              store.Store
-	Vault           *vault.Vault
-	Broker          *broker.Broker
-	Sessions        *auth.SessionManager
-	Adapters        *adapters.Registry
-	Providers       map[string]*auth.Provider
+	DB        store.Store
+	Vault     *vault.Vault
+	Broker    *broker.Broker
+	Sessions  *auth.SessionManager
+	Adapters  *adapters.Registry
+	Providers map[string]*auth.Provider
+	// OAuthProviders are the real OAuth 2.0 providers (github/google/
+	// slack) for the connect flow and for broker minting.
+	OAuthProviders map[string]*oauthproviders.Provider
+	// SCIM is the SCIM 2.0 service; nil when SCIM is not configured.
+	SCIM *scim.Service
+	// AuditSync pushes local audit events to the team server (local
+	// mode); nil when no team server is configured.
+	AuditSync *auditsync.Syncer
+	// SyncToken is the bearer token accepted by POST /v1/audit/sync.
+	SyncToken       string
 	DevLoginEnabled bool
 	Mode            string // "server" | "local" (laptop)
 	TeamServer      string // team server URL for audit sync in local mode; "" = none
@@ -130,7 +143,7 @@ func (s *Server) audit(u *store.User, tenantID, action, decision, detail string)
 // --- health / meta ---
 
 func (s *Server) Health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"status": "ok", "mode": s.Mode, "version": "0.2.0"})
+	writeJSON(w, 200, map[string]any{"status": "ok", "mode": s.Mode, "version": "0.3.0"})
 }
 
 func (s *Server) LocalStatus(w http.ResponseWriter, r *http.Request) {
@@ -245,10 +258,9 @@ func (s *Server) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/ui", http.StatusFound)
 }
 
-// SCIM stub: honest 501, not a fake implementation (see docs/idp.md).
-func (s *Server) SCIMUsers(w http.ResponseWriter, r *http.Request) {
-	writeErr(w, http.StatusNotImplemented, "scim_not_implemented", "SCIM provisioning is not implemented in v0.1 — see docs/idp.md for the design and the manual provisioning path")
-}
+// SCIM is implemented in scim.go (SCIMUsers / SCIMUserByID /
+// SCIMGroups) using the internal/scim service. The old 501 stub was
+// removed in v0.3; see docs/idp.md.
 
 // --- broker endpoints ---
 
@@ -764,9 +776,17 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/auth/dev-login", s.DevLogin)
 	mux.HandleFunc("/auth/login", s.OIDCLogin)
 	mux.HandleFunc("/auth/callback", s.OIDCCallback)
+	mux.HandleFunc("/auth/connect", s.OAuthConnect)
+	mux.HandleFunc("/auth/oauth/callback", s.OAuthCallback)
 	mux.HandleFunc("/auth/logout", s.Logout)
 	mux.HandleFunc("/v1/me", s.Me)
+	mux.HandleFunc("/scim/v2/ServiceProviderConfig", s.SCIMServiceProviderConfig)
 	mux.HandleFunc("/scim/v2/Users", s.SCIMUsers)
+	mux.HandleFunc("/scim/v2/Users/", s.SCIMUserByID)
+	mux.HandleFunc("/scim/v2/Groups", s.SCIMGroups)
+	mux.HandleFunc("/v1/audit/sync", s.ReceiveAuditSync)
+	mux.HandleFunc("/v1/audit/sync-now", s.SyncAuditNow)
+	mux.HandleFunc("/v1/audit/sync/status", s.AuditSyncStatus)
 
 	mux.HandleFunc("/v1/exchange", s.Exchange)
 	mux.HandleFunc("/v1/mint", s.Mint)

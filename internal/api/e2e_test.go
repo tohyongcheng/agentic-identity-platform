@@ -102,7 +102,10 @@ func TestE2EHappyPath(t *testing.T) {
 	}
 	_ = json.Unmarshal([]byte(body), &grant)
 	// 4. Connect an account (refresh token must never come back).
-	code, body = e2ePost(t, client, base+"/v1/connections", map[string]any{"provider": "github", "refresh_token": "E2E-REFRESH-SECRET", "scopes": []string{"repo:read"}})
+	// The test server registers only the demo provider, so the E2E
+	// connection uses "demo"; real-provider routing is covered in
+	// the broker tests (TestExchangeRoutesToRealProviderByAudience).
+	code, body = e2ePost(t, client, base+"/v1/connections", map[string]any{"provider": "demo", "refresh_token": "E2E-REFRESH-SECRET", "scopes": []string{"repo:read"}})
 	if code != 201 {
 		t.Fatalf("create connection: %d %s", code, body)
 	}

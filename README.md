@@ -1,10 +1,34 @@
 # Agentic Identity Platform
 
-> **v0.2.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
+> **v0.3.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
 
 Apache 2.0 · Go (stdlib only) · No Kubernetes required · Runs on a laptop or in BYOC.
 
 Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven layers, one contract per layer, pluggable sandbox runtimes.
+
+## What works in v0.3 (new since v0.2)
+
+- **Real OAuth providers** — GitHub / Google / Slack behind the
+  `broker.Provider` interface: `GET /auth/connect?provider=…`
+  (PKCE S256), `GET /auth/oauth/callback` (refresh token encrypted
+  into a Connection immediately, never returned), audience-based
+  routing in Exchange, and a loud failure when a real provider is
+  not configured — never a silent demo fallback. The demo provider
+  still mints clearly-labelled `demo_at_…` tokens. See
+  `docs/oauth-providers.md`.
+- **SCIM 2.0 provisioning** — `internal/scim`: Users list/create/
+  get/replace/patch/delete + Groups, bearer-token auth, IdP group →
+  role mapping, and deprovisioning that cascades revocation of all
+  the user's grants (a deprovisioned user can never exchange
+  again). See `docs/idp.md`.
+- **Audit sync from local mode** — `internal/auditsync`: watermarked,
+  at-least-once push to the team server every 60s, deduped by event
+  ID on receipt (`POST /v1/audit/sync`), `POST /v1/audit/sync-now`,
+  `GET /v1/audit/sync/status`. See `docs/audit-sync.md`.
+- **Modal / Vercel / Cloudflare / Microsandbox adapters** — same
+  honest pattern as E2B/Daytona: clear "not configured" error
+  without credentials, no live API call claimed. See
+  `docs/adapters/modal-vercel-cloudflare-microsandbox.md`.
 
 ## What works in v0.2 (new since v0.1)
 
@@ -31,8 +55,8 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 
 - **API** — versioned REST, OpenAPI 3.1 (`openapi.yaml`): `POST /v1/exchange` (RFC 8693-style), `POST /v1/mint`, `POST /v1/revoke`, tenants, teams, grants, connections, policies, agents, audit.
 - **Multi-tenancy with teams** — tenants, team workspaces, RBAC roles: Tenant Admin, SecOps, Team Admin, Agent Owner, User, Auditor.
-- **IdP integration** — generic OIDC (Entra / Okta / Google as configurable providers) with discovery, PKCE and RS256 ID-token verification; local dev login for testing. **SCIM is NOT implemented in v0.1** — `/scim/v2/Users` returns 501 honestly; see `docs/idp.md`.
-- **Credential broker** — refresh tokens envelope-encrypted (AES-256-GCM, per-tenant DEK, local KMS key), mint short-lived (5 min) access tokens, **never returns a refresh token**. Demo provider mints clearly-labelled `demo_at_…` tokens; no real provider is connected in v0.1.
+- **IdP integration** — generic OIDC (Entra / Okta / Google as configurable providers) with discovery, PKCE and RS256 ID-token verification; local dev login for testing. **SCIM 2.0 is implemented in v0.3** — `/scim/v2/Users` + `/scim/v2/Groups`, bearer-token auth, deprovision cascades revocation; see `docs/idp.md`.
+- **Credential broker** — refresh tokens envelope-encrypted (AES-256-GCM, per-tenant DEK, local KMS key), mint short-lived (5 min) access tokens, **never returns a refresh token**. Demo provider mints clearly-labelled `demo_at_…` tokens; real providers (GitHub/Google/Slack) are connected in v0.3 — see `docs/oauth-providers.md`.
 - **Policy + gateway** — per-call allow/deny/step-up (high-impact tools need human approval), session call budget, allow-listed hosts; egress proxy injects the token for an allowed destination only and redacts it from responses.
 - **Sandbox adapters** — interface `Create/Destroy/Attest/InjectPlaceholder/RouteEgress/Observe` with two adapters: `local` (dev stub, honestly labelled *not* a security boundary) and `northflank` (Northflank egress proxy as `RouteEgress`; returns a clear error when not configured — **no live Northflank integration is claimed**).
 - **UI** — single UI, two views: **Platform controls** (tenants, policies, registry, audit, revocation centre) and **User controls** (my grants, my consents, connected accounts, per-agent permissions, my activity). Same API/UI locally and against a team server.
@@ -55,16 +79,16 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 
 ## What is stubbed / not yet built
 
-| Item | Status in v0.1 |
+| Item | Status in v0.3 |
 |---|---|
-| Real OAuth providers (GitHub/Google/Slack) | Interface only; demo provider mints `demo_at_…` |
-| SCIM provisioning | 501 stub + design doc |
+| Real OAuth providers (GitHub/Google/Slack) | Implemented (connect flow, audience routing, loud failure when unconfigured); provider-side revocation on revoke is v0.4 |
+| SCIM provisioning | Implemented (Users/Groups, deprovision cascade); bulk + wider filters are v0.4 |
 | Postgres store | `store.Store` interface; file DB default, Postgres via `DATABASE_URL` — live conformance not yet run (no Postgres in the dev VM) |
 | SPIRE / SPIFFE SVIDs | SPIFFE ID validation + `Attestor` interface + dev attestor; real gRPC Workload API client is the next step |
 | OPA/Cedar policy engine | Built-in (default), OPA client, Cedar-compatible subset — all fail closed |
-| E2B/Daytona adapters | Written, not live-tested (no credentials); Modal/Vercel/Cloudflare/Microsandbox adapters still unwritten |
-| Live Northflank / E2B / Daytona API calls | Adapters record sessions + return egress config; live API calls are v0.3 |
-| Audit sync to team server (local mode) | Queued design in `docs/laptop.md`; not yet implemented |
+| E2B/Daytona/Modal/Vercel/Cloudflare/Microsandbox adapters | Written, not live-tested (no credentials) |
+| Live Northflank / E2B / Daytona / Modal / Vercel / Cloudflare / Microsandbox API calls | Adapters record sessions + return egress config; live API calls are v0.4 |
+| Audit sync to team server (local mode) | Implemented (watermarked, deduped, tested); signed audit (hash chain) is v1.0 |
 | Secure Enclave / TPM-backed keys | Keychain / Secret Service where available; v0.1 reports the actual backend honestly |
 | Rate limiting / abuse controls | Not implemented in v0.1 — see `docs/enterprise-readiness.md` |
 | Master-key / DEK rotation (built-in vault) | Not implemented — rotate at the secret level instead (implemented in `internal/secrets`) |

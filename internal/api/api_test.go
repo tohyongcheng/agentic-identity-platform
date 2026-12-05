@@ -12,6 +12,8 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/adapters"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/oauthproviders"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/scim"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/vault"
@@ -71,6 +73,9 @@ func testServer(t *testing.T) (*Server, *store.DB) {
 		DB: db, Vault: v, Broker: br,
 		Sessions:        auth.NewSessionManager("test-session-secret"),
 		Adapters:        adapters.NewRegistry(adapters.NewLocalAdapter(t.TempDir()), adapters.NewNorthflankFromEnv()),
+		OAuthProviders:  map[string]*oauthproviders.Provider{},
+		SCIM:            &scim.Service{DB: db, Token: "scim-test-token", TenantID: "tnt", Revoker: func(kind, id, reason string) (int, error) { return br.Revoke(kind, id, reason) }},
+		SyncToken:       "sync-test-token",
 		DevLoginEnabled: true, Mode: "server", Secrets: reg,
 		KeychainStatus: "n/a (server mode)",
 	}
@@ -384,10 +389,107 @@ func TestAuditTenantIsolation(t *testing.T) {
 	}
 }
 
-func TestSCIMIs501(t *testing.T) {
+func TestSCIMAPI(t *testing.T) {
+	srv, db := testServer(t)
+	auth := map[string]string{"Authorization": "Bearer scim-test-token"}
+	// No token -> 401.
+	if rec := doReq(t, srv, "GET", "/scim/v2/Users", nil, nil, nil); rec.Code != 401 {
+		t.Fatalf("SCIM without token must be 401, got %d", rec.Code)
+	}
+	// ServiceProviderConfig is public and honest about capabilities.
+	if rec := doReq(t, srv, "GET", "/scim/v2/ServiceProviderConfig", nil, nil, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "bulk") {
+		t.Fatalf("ServiceProviderConfig must be 200 and honest: %d %s", rec.Code, rec.Body.String())
+	}
+	// Create a user.
+	rec := doReq(t, srv, "POST", "/scim/v2/Users", map[string]any{
+		"userName": "scim-new@acme.example",
+		"name":     map[string]any{"givenName": "Scim", "familyName": "New"},
+		"groups":   []map[string]any{{"value": "secops"}},
+	}, nil, auth)
+	if rec.Code != 201 || !strings.Contains(rec.Body.String(), "scim-new@acme.example") {
+		t.Fatalf("SCIM create must be 201: %d %s", rec.Code, rec.Body.String())
+	}
+	var created map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := created["id"].(string)
+	if id == "" {
+		t.Fatal("created user must have an id")
+	}
+	// Role from group: secops.
+	if created["role"] != "secops" {
+		t.Fatalf("secops group must map to secops role, got %v", created["role"])
+	}
+	// Get it back; list + filter.
+	if rec := doReq(t, srv, "GET", "/scim/v2/Users/"+id, nil, nil, auth); rec.Code != 200 {
+		t.Fatalf("SCIM get must be 200: %d", rec.Code)
+	}
+	if rec := doReq(t, srv, "GET", `/scim/v2/Users?filter=userName%20eq%20%22scim-new@acme.example%22`, nil, nil, auth); rec.Code != 200 || !strings.Contains(rec.Body.String(), "scim-new@acme.example") {
+		t.Fatalf("SCIM filter must find the user: %d %s", rec.Code, rec.Body.String())
+	}
+	// Deprovision via PATCH active=false: user is retained, marked
+	// deprovisioned, and their grant is revoked.
+	rec = doReq(t, srv, "PATCH", "/scim/v2/Users/"+id, map[string]any{
+		"Operations": []map[string]any{{"op": "replace", "path": "active", "value": false}},
+	}, nil, auth)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"active":false`) {
+		t.Fatalf("SCIM patch active=false must be 200: %d %s", rec.Code, rec.Body.String())
+	}
+	u, ok := db.User(id)
+	if !ok || !u.Deprovisioned {
+		t.Fatalf("user must be marked deprovisioned in the store")
+	}
+	// Cross-tenant: the tnt2 admin is not visible to this SCIM tenant.
+	if rec := doReq(t, srv, "GET", "/scim/v2/Users/usr-admin2", nil, nil, auth); rec.Code != 404 {
+		t.Fatalf("SCIM must not leak other tenants' users, got %d", rec.Code)
+	}
+	// Groups.
+	if rec := doReq(t, srv, "GET", "/scim/v2/Groups", nil, nil, auth); rec.Code != 200 {
+		t.Fatalf("SCIM groups list must be 200: %d", rec.Code)
+	}
+	// DELETE deprovisions, never hard-deletes.
+	if rec := doReq(t, srv, "DELETE", "/scim/v2/Users/"+id, nil, nil, auth); rec.Code != 204 {
+		t.Fatalf("SCIM delete must be 204: %d", rec.Code)
+	}
+	if _, ok := db.User(id); !ok {
+		t.Fatal("SCIM delete must retain the user record")
+	}
+}
+
+func TestAuditSyncReceive(t *testing.T) {
+	srv, db := testServer(t)
+	// Unauthenticated -> 401.
+	if rec := doReq(t, srv, "POST", "/v1/audit/sync", map[string]any{"events": []any{}}, nil, nil); rec.Code != 401 {
+		t.Fatalf("audit sync without token must be 401, got %d", rec.Code)
+	}
+	h := map[string]string{"Authorization": "Bearer sync-test-token"}
+	ev := map[string]any{"id": "evt-remote-1", "timestamp": time.Now(), "tenant_id": "tnt", "actor": "laptop", "action": "exchange", "decision": "allow"}
+	if rec := doReq(t, srv, "POST", "/v1/audit/sync", map[string]any{"source": "laptop", "events": []any{ev}}, nil, h); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"accepted":1`) {
+		t.Fatalf("audit sync receive must accept 1: %d %s", rec.Code, rec.Body.String())
+	}
+	// Retry of the same batch is deduped, not double-counted.
+	if rec := doReq(t, srv, "POST", "/v1/audit/sync", map[string]any{"source": "laptop", "events": []any{ev}}, nil, h); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"duplicates":1`) {
+		t.Fatalf("audit sync retry must dedupe: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(db.AuditList("tnt", 100)) != 1 {
+		t.Fatalf("exactly one remote event must be stored, got %d", len(db.AuditList("tnt", 100)))
+	}
+	// Status endpoint: no team server configured in testServer.
+	admin := login(t, srv, "admin@acme.example")
+	if rec := doReq(t, srv, "GET", "/v1/audit/sync/status", nil, admin, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"configured":false`) {
+		t.Fatalf("audit sync status must report unconfigured: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, srv, "POST", "/v1/audit/sync-now", nil, admin, nil); rec.Code != 503 {
+		t.Fatalf("sync-now without a team server must be 503, got %d", rec.Code)
+	}
+}
+
+func TestOAuthConnectUnknownProvider(t *testing.T) {
 	srv, _ := testServer(t)
-	if rec := doReq(t, srv, "GET", "/scim/v2/Users", nil, nil, nil); rec.Code != 501 {
-		t.Fatalf("SCIM must be an honest 501, got %d", rec.Code)
+	admin := login(t, srv, "admin@acme.example")
+	if rec := doReq(t, srv, "GET", "/auth/connect?provider=nope", nil, admin, nil); rec.Code != 400 {
+		t.Fatalf("connect with an unconfigured provider must be 400, got %d", rec.Code)
 	}
 }
 

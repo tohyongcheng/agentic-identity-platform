@@ -137,6 +137,11 @@ func (b *Broker) Exchange(req ExchangeRequest) (*ExchangeResult, error) {
 		b.audit(grant, req, "exchange", "deny", "grant_revoked")
 		return nil, ErrGrantRevoked
 	}
+	// A SCIM-deprovisioned user can never exchange again.
+	if u, ok := b.DB.User(grant.UserID); ok && u.Deprovisioned {
+		b.audit(grant, req, "exchange", "deny", "user_deprovisioned")
+		return nil, errors.New("user_deprovisioned")
+	}
 	if now.After(grant.ExpiresAt) {
 		b.audit(grant, req, "exchange", "deny", "grant_expired")
 		return nil, ErrGrantExpired
@@ -199,22 +204,10 @@ func (b *Broker) Exchange(req ExchangeRequest) (*ExchangeResult, error) {
 		b.audit(grant, req, "exchange", "deny", "policy: "+dec.Reason)
 		return nil, fmt.Errorf("%w: %s", ErrPolicyDeny, dec.Reason)
 	}
-	// Find the user's connection for this audience's provider.
-	// v0.1: the demo connection is used when the provider is "demo".
-	// Real providers: look up the connection by provider name derived from audience.
-	providerName := "demo"
-	var conn *store.Connection
-	for _, c := range b.DB.ListConnections(grant.TenantID) {
-		if c.UserID == grant.UserID && c.TenantID == grant.TenantID {
-			conn = c
-			providerName = c.Provider
-			break
-		}
-	}
-	prov, ok := b.Providers[providerName]
-	if !ok {
-		prov = DemoProvider{}
-		providerName = "demo"
+	conn, providerName, prov, err := b.exchangeProvider(req, grant)
+	if err != nil {
+		b.audit(grant, req, "exchange", "deny", err.Error())
+		return nil, err
 	}
 	var refresh string
 	if conn != nil && conn.EncryptedRefresh != "" {
@@ -237,6 +230,65 @@ func (b *Broker) Exchange(req ExchangeRequest) (*ExchangeResult, error) {
 		AccessToken: token, TokenType: "Bearer", ExpiresIn: expiresIn,
 		Audience: req.Audience, Provider: providerName, Demo: providerName == "demo",
 	}, nil
+}
+
+// providerForAudience maps an audience host to the OAuth provider
+// that serves it. Unknown audiences fall back to "demo" only when
+// the grant's connection is a demo connection; real providers are
+// never silently replaced by the demo provider.
+func providerForAudience(audience string) string {
+	a := strings.ToLower(audience)
+	switch {
+	case strings.Contains(a, "github"):
+		return "github"
+	case strings.Contains(a, "google"), strings.Contains(a, "gmail"), strings.Contains(a, "googleapis"):
+		return "google"
+	case strings.Contains(a, "slack"):
+		return "slack"
+	default:
+		return ""
+	}
+}
+
+// Find the user's connection for this audience's provider.
+// v0.3: prefer a connection whose Provider matches the audience's
+// provider (github/google/slack); fall back to the user's first
+// connection only if no provider-specific one exists. A real
+// provider that is not registered is an error, never a silent
+// demo fallback — a demo token must never be presented as a real
+// provider token.
+func (b *Broker) connectionFor(req ExchangeRequest, grant *store.Grant) (*store.Connection, string) {
+	want := providerForAudience(req.Audience)
+	var first *store.Connection
+	for _, c := range b.DB.ListConnections(grant.TenantID) {
+		if c.UserID != grant.UserID || c.TenantID != grant.TenantID {
+			continue
+		}
+		if first == nil {
+			first = c
+		}
+		if want != "" && c.Provider == want {
+			return c, want
+		}
+	}
+	if first != nil {
+		return first, first.Provider
+	}
+	return nil, "demo"
+}
+
+// exchangeProvider resolves the provider for an exchange. It is
+// separated from Exchange so tests can call it directly.
+func (b *Broker) exchangeProvider(req ExchangeRequest, grant *store.Grant) (*store.Connection, string, Provider, error) {
+	conn, providerName := b.connectionFor(req, grant)
+	if providerName == "demo" {
+		return conn, providerName, DemoProvider{}, nil
+	}
+	prov, ok := b.Providers[providerName]
+	if !ok {
+		return nil, providerName, nil, fmt.Errorf("oauth provider %s not configured (set AIP_%s_CLIENT_ID/SECRET, see docs/oauth-providers.md)", providerName, strings.ToUpper(providerName))
+	}
+	return conn, providerName, prov, nil
 }
 
 // MintLease creates a short-lived dynamic machine secret. The value is
