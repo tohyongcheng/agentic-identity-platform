@@ -77,7 +77,8 @@ func (s *Server) OAuthCallback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, "oauth_exchange_failed", err.Error())
 		return
 	}
-	enc, err := s.Vault.EncryptRefresh(u.TenantID, refresh)
+	// Team-scoped encryption (v0.4e): sealed under the user's team DEK.
+	enc, err := s.Vault.EncryptRefreshFor(u.TenantID, u.TeamID, refresh)
 	if err != nil {
 		writeErr(w, 500, "vault_failed", err.Error())
 		return
@@ -95,7 +96,7 @@ func (s *Server) OAuthCallback(w http.ResponseWriter, r *http.Request) {
 		conn = &store.Connection{ID: NewID("con"), TenantID: u.TenantID, UserID: u.ID, Provider: name, CreatedAt: time.Now()}
 	}
 	conn.EncryptedRefresh = enc
-	conn.KeyID = s.Vault.KeyID()
+	conn.KeyID = s.Vault.DEKKeyID(u.TenantID, u.TeamID)
 	conn.Scopes = p.Scopes
 	conn.LastRefreshedAt = time.Now()
 	if err := s.DB.PutConnection(conn); err != nil {

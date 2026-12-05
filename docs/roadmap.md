@@ -95,6 +95,34 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   structured logs, `/healthz` OTEL status, graceful shutdown so
   the batcher flushes. See `docs/observability.md`.
 
+## v0.4e — done (this branch)
+
+- Sub-agent chain verification (spec §6, audit gap 6): the broker
+  verifies `act_chain` itself — every hop must hold a live grant
+  for the same user/tenant, be registered and unsuspended, no
+  cycles, leaf is the root grant's agent, length within the
+  tenant's `max_delegation_depth` (default 3, clamped [1, 10],
+  settable via `POST /v1/tenants` / `PUT /v1/tenants/{id}`).
+  The token is minted with the **intersection** of every hop's
+  live grant permissions, reported as `effective_permissions`, and
+  the full verified chain is in every audit record. An empty
+  scope list on a hop imposes no narrowing (identity element of
+  the intersection). See `docs/chain.md`.
+- Per-team DEKs (spec §8A, audit gap 8): refresh tokens are sealed
+  under a per-team DEK wrapped by the master key; ciphertext
+  format `aipv2:` + base64(version || nonce || ct); legacy
+  bare-base64 ciphertexts are rejected. Team isolation is
+  cryptographic — cross-team decryption fails (tested).
+- Master-key / DEK rotation without restart (audit gap 8):
+  `POST /v1/keys/rotate` (team-dek / master; master rotation
+  re-wraps every DEK and rolls back on failure),
+  `POST /v1/keys/shred` (team / tenant crypto-shredding).
+  Old DEK versions stay decryptable until their leases expire.
+  See `docs/secrets.md`.
+- Version 0.4.3. Reconciliation note: v0.4b → 0.4.1, v0.4d →
+  0.4.2, v0.4c stayed 0.4.0 — merge the v0.4 branches in order
+  and take the highest version (see `docs/chain.md`).
+
 ## v0.4a — done (this branch)
 
 - Step-up approval workflow (spec §7): a PDP `step_up` no longer

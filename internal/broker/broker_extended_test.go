@@ -139,15 +139,29 @@ func TestExchangeRevokeUnknownKind(t *testing.T) {
 }
 
 func TestExchangeDelegationDepth(t *testing.T) {
-	b, _, _ := fixture(t)
+	b, db, _ := fixture(t)
 	_, err := b.Exchange(ExchangeRequest{AgentID: "agt", SessionID: "ses", GrantID: "grt",
 		Audience: "api.github.com", Tool: "http.fetch", ActChain: []string{"a", "b", "c", "d"}})
 	if err == nil || !strings.Contains(err.Error(), "delegation depth") {
 		t.Fatalf("expected delegation depth denial, got %v", err)
 	}
-	// Depth 3 is allowed.
+	// A forged chain (unknown agents) is denied even within the depth.
+	_, err = b.Exchange(ExchangeRequest{AgentID: "agt", SessionID: "ses", GrantID: "grt",
+		Audience: "api.github.com", Tool: "http.fetch", ActChain: []string{"a", "b", "c"}})
+	if err == nil {
+		t.Fatal("unregistered chain hops must be denied")
+	}
+	// Depth 3 is allowed for a real chain: register a and b with live
+	// grants for the same user, ending at the grant agent.
+	now := time.Now()
+	for _, id := range []string{"a", "b"} {
+		db.Agents[id] = &store.Agent{ID: id, TenantID: "tnt", SPIFFEID: "spiffe://acme.example/agents/" + id}
+		db.Grants["grt-"+id] = &store.Grant{ID: "grt-" + id, TenantID: "tnt", UserID: "usr", AgentID: id,
+			PermissionSet: "Read GitHub", Permissions: []string{"repo:read"},
+			Services: []string{"api.github.com"}, ExpiresAt: now.Add(time.Hour)}
+	}
 	if _, err := b.Exchange(ExchangeRequest{AgentID: "agt", SessionID: "ses", GrantID: "grt",
-		Audience: "api.github.com", Tool: "http.fetch", ActChain: []string{"a", "b", "c"}}); err != nil {
+		Audience: "api.github.com", Tool: "http.fetch", ActChain: []string{"a", "b", "agt"}}); err != nil {
 		t.Fatalf("depth 3 should be allowed: %v", err)
 	}
 }

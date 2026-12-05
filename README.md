@@ -1,6 +1,6 @@
 # Agentic Identity Platform
 
-> **v0.4.2.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
+> **v0.4.3.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
 
 Apache 2.0 · Go (stdlib only) · No Kubernetes required · Runs on a laptop or in BYOC.
 
@@ -101,7 +101,8 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 | Secure Enclave / TPM-backed keys | Keychain / Secret Service where available; v0.1 reports the actual backend honestly |
 | Step-up approval workflow | Implemented in v0.4a (202 → approve/deny → resume once; critical = two approvers); approver push notification is a follow-up — see `docs/approvals.md` |
 | Rate limiting / abuse controls | Implemented in v0.4b — per-agent/grant/destination token buckets, 429 + Retry-After, breach audited + metered; see `docs/rate-limiting.md` |
-| Master-key / DEK rotation (built-in vault) | Not implemented — rotate at the secret level instead (implemented in `internal/secrets`) |
+| Master-key / DEK rotation (built-in vault) | Implemented in v0.4e — per-team DEK rotation, master-key rotation re-wrapping all DEKs, crypto-shredding; no restart — see `docs/secrets.md` |
+| Sub-agent chain verification | Implemented in v0.4e — broker verifies `act_chain`, mints with the intersection of every hop's live grants, per-tenant depth (default 3, max 10) — see `docs/chain.md` |
 | Docker Compose | **Not tested — Docker is not installed in this VM**; run it on a machine with Docker before relying on it |
 
 ## Enterprise readiness

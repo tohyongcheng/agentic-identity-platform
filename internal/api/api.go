@@ -585,20 +585,70 @@ func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Name string `json:"name"`
-		Slug string `json:"slug"`
+		Name               string `json:"name"`
+		Slug               string `json:"slug"`
+		MaxDelegationDepth int    `json:"max_delegation_depth,omitempty"`
 	}
 	if err := s.decode(r, &body); err != nil || body.Name == "" {
 		writeErr(w, 400, "bad_request", "name required")
 		return
 	}
-	t := &store.Tenant{ID: NewID("tnt"), Name: body.Name, Slug: body.Slug, CreatedAt: time.Now()}
+	t := &store.Tenant{ID: NewID("tnt"), Name: body.Name, Slug: body.Slug, CreatedAt: time.Now(),
+		MaxDelegationDepth: clampDepth(body.MaxDelegationDepth)}
 	if err := s.DB.PutTenant(t); err != nil {
 		writeErr(w, 500, "store_failed", err.Error())
 		return
 	}
 	s.audit(u, t.ID, "tenant_create", "allow", t.Name)
 	writeJSON(w, 201, t)
+}
+
+// updateTenant sets a tenant's delegation depth limit (spec §6, v0.4e).
+// Tenant Admin / SecOps only; the caller must belong to the tenant.
+func (s *Server) updateTenant(w http.ResponseWriter, r *http.Request) {
+	u := s.requireRole(w, r, store.RoleTenantAdmin, store.RoleSecOps)
+	if u == nil {
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/v1/tenants/")
+	if id == "" || strings.Contains(id, "/") {
+		writeErr(w, 400, "bad_request", "tenant id required")
+		return
+	}
+	t, ok := s.DB.Tenant(id)
+	if !ok || t.ID != u.TenantID && u.Role != store.RoleSecOps {
+		writeErr(w, 404, "not_found", "tenant not found")
+		return
+	}
+	var body struct {
+		MaxDelegationDepth int `json:"max_delegation_depth"`
+	}
+	if err := s.decode(r, &body); err != nil {
+		writeErr(w, 400, "bad_request", "invalid body")
+		return
+	}
+	t.MaxDelegationDepth = clampDepth(body.MaxDelegationDepth)
+	if err := s.DB.PutTenant(t); err != nil {
+		writeErr(w, 500, "store_failed", err.Error())
+		return
+	}
+	s.audit(u, t.ID, "tenant_update", "allow", fmt.Sprintf("max_delegation_depth=%d", t.MaxDelegationDepth))
+	writeJSON(w, 200, t)
+}
+
+// clampDepth normalises a requested delegation depth: 0 = spec
+// default (stored as 0), otherwise clamped to [1, 10].
+func clampDepth(d int) int {
+	if d == 0 {
+		return 0
+	}
+	if d < 1 {
+		return 1
+	}
+	if d > 10 {
+		return 10
+	}
+	return d
 }
 
 func (s *Server) listGeneric(w http.ResponseWriter, r *http.Request, kind string) {
@@ -679,13 +729,15 @@ func (s *Server) createConnection(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", "provider and refresh_token required")
 		return
 	}
-	enc, err := s.Vault.EncryptRefresh(u.TenantID, body.RefreshToken)
+	// Team-scoped encryption (v0.4e): the refresh token is sealed
+	// under the user's team DEK, so only that team's key opens it.
+	enc, err := s.Vault.EncryptRefreshFor(u.TenantID, u.TeamID, body.RefreshToken)
 	if err != nil {
 		writeErr(w, 500, "vault_failed", err.Error())
 		return
 	}
 	c := &store.Connection{ID: NewID("con"), TenantID: u.TenantID, UserID: u.ID, Provider: body.Provider,
-		EncryptedRefresh: enc, KeyID: s.Vault.KeyID(), Scopes: body.Scopes, CreatedAt: time.Now()}
+		EncryptedRefresh: enc, KeyID: s.Vault.DEKKeyID(u.TenantID, u.TeamID), Scopes: body.Scopes, CreatedAt: time.Now()}
 	if err := s.DB.PutConnection(c); err != nil {
 		writeErr(w, 500, "store_failed", err.Error())
 		return
@@ -950,6 +1002,15 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/attest", s.Attest)
 	mux.HandleFunc("/v1/secrets/rotate", s.RotateSecret)
 	mux.HandleFunc("/v1/secrets/revoke-all", s.RevokeAllSecrets)
+	mux.HandleFunc("/v1/keys/rotate", s.rotateKeys)
+	mux.HandleFunc("/v1/keys/shred", s.shredKeys)
+	mux.HandleFunc("/v1/tenants/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			s.updateTenant(w, r)
+		} else {
+			writeErr(w, 405, "method_not_allowed", "use PUT to update a tenant")
+		}
+	})
 
 	mux.HandleFunc("/v1/tenants", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {

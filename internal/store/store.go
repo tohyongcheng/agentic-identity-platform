@@ -39,6 +39,10 @@ type Tenant struct {
 	// 0 = platform default (90 days). The chain anchor of the last
 	// pruned event is kept, so pruning never breaks verification.
 	AuditRetentionDays int `json:"audit_retention_days,omitempty"`
+	// MaxDelegationDepth is the per-tenant sub-agent delegation depth
+	// limit (spec §6, v0.4e). 0 = spec default (3); the chain package
+	// clamps to [1, 10]. Persisted in Postgres (v0.4e).
+	MaxDelegationDepth int `json:"max_delegation_depth,omitempty"`
 }
 
 type Team struct {

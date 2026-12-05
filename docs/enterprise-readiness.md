@@ -11,16 +11,22 @@ See the test files for the full list; headline coverage:
 - **Exchange / mint / revoke** — happy path, wrong audience,
   expired grant, revoked grant / session / agent / user cascades,
   delegation depth > 3, sub-agent narrowing (different permission
-  set denied), unique tokens per exchange, audit on allow and deny.
+  set denied), chain intersection (child minted with the
+  intersection of every hop's live grants, forged / suspended /
+  revoked hop denied, per-tenant depth), unique tokens per
+  exchange, audit on allow and deny.
 - **Policy** — table-driven allow / deny / step-up, session call
   budget, host allow-list including suffix-trick hosts, disabled
   policies, tenant/agent scoping, fail-closed with no policy.
 - **Gateway** — token injected only for the granted audience
   (`CallChecked`), suffix-trick denial, redaction of every
   occurrence in the response body, upstream errors.
-- **Vault** — round-trip, cross-tenant decrypt failure, tampered /
-  truncated / non-base64 ciphertext failure, wrong master key,
-  non-deterministic ciphertext (random nonce), key validation.
+- **Vault** — round-trip, cross-tenant decrypt failure, **cross-team
+  decrypt failure**, per-team DEK rotation without restart, master-key
+  rotation re-wrapping every DEK, crypto-shredding a team/tenant,
+  tampered / truncated / non-base64 / legacy-format ciphertext
+  failure, wrong master key, non-deterministic ciphertext (random
+  nonce), key validation.
 - **Auth** — RS256 ID-token verification against a real JWKS
   (happy path, expired, wrong issuer, wrong audience, missing
   audience, wrong kid, wrong key, `alg=none`), PKCE S256
@@ -105,7 +111,7 @@ See the test files for the full list; headline coverage:
 | Audit sync from local mode | **Implemented in v0.3** (watermarked, at-least-once, deduped; tested incl. offline → retry + live smoke test) | **Signed audit (hash chain) implemented in v0.4c** — per-tenant SHA-256 chain, `GET /v1/audit/verify`, retention pruning with anchor, SIEM export (file/webhook), sync-time hash verification; WORM + key-based signing are still v1.0 — see `docs/audit.md` |
 | Docker Compose | **Not tested — Docker is not installed in this VM** | Run `docker compose up --build` on a machine with Docker and re-run the E2E suite against it |
 | Rate limiting / abuse controls | **Implemented in v0.4b** (per-agent 60/min, per-grant 30/min, per-destination 20/min token buckets; breach = 429 + Retry-After + audit + metric; see `docs/rate-limiting.md`) | Multi-replica ceiling is per-replica (shared limiter is v1.0); SCIM/OIDC/approval endpoints have no rate limit yet |
-| Master-key / DEK rotation | Not implemented in the built-in vault | Rotate at the secret level (implemented) or point the vault at a KMS/HSM; test re-encryption |
+| Master-key / DEK rotation | **Implemented in v0.4e** (per-team DEK rotation, master-key rotation re-wrapping all DEKs, crypto-shredding; tested incl. exchange still working after both rotations, and failing after a shred — see `docs/secrets.md`) | Per-tenant KMS/HSM-backed master key (local KMS key is a deployment default, not an enterprise control) |
 | TLS termination | Server serves plain HTTP in v0.1 | Run behind TLS (reverse proxy / ingress) in every non-local deployment |
 | Bearer replay within TTL | **Mitigated in v0.4b:** the gateway verifies a DPoP proof bound to method/URL/token-hash before injecting (see `docs/proof-tokens.md`); presented-proof enforcement on Exchange is opt-in (`AIP_PROOF_ENFORCE=true`). A bearer token with no proof still replays within its 300s TTL if the gateway is bypassed — keep the gateway as the only egress path | Enable `AIP_PROOF_ENFORCE=true` once gateway clients present proofs; WIMSE proof tokens are the v1.0 step |
 
