@@ -226,7 +226,41 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   landed earlier as v0.4d / v0.4c; Secure Enclave / TPM-backed
   local keys are still open.
 
-## v1.1 (next)
+## v1.3 — shared rate limiter + revocation cache + cross-host attestation (this release)
+
+- **Shared rate limiter** (`AIP_RATE_LIMIT_STORE=postgres|redis|memory`;
+  default postgres when `DATABASE_URL` is set): token buckets in
+  `rate_limit_buckets` (row-locked allow) or Redis (atomic Lua
+  script). A per-agent ceiling is enforced once across replicas,
+  not once per replica. Both backends fail closed on error. See
+  `docs/rate-limiting.md`. Live-tested against Postgres 16 and
+  Redis 7.
+- **Shared revocation cache**: revocations recorded in the
+  `revocations` table; every `Exchange` consults it, so a revoke
+  on one replica denies on every other — even one that missed the
+  SSF signal or whose store still shows the subject live. See
+  `docs/revocation.md`.
+- **Cross-host per-hop attestation**: `chain.VerifyAttested`
+  attests every hop; hops with an `attest_endpoint` are verified
+  through the SPIRE server (`AIP_ATTESTOR=spire-server` /
+  `AIP_REMOTE_ATTESTOR=spire-server`, entry + agent lookup) or a
+  peer AIP server (`AIP_REMOTE_ATTESTOR=http-peer`,
+  `POST /v1/attest/remote`, bearer `AIP_ATTEST_PEER_TOKEN`, no
+  SVID bytes ever cross the wire). Closes the v1.1 same-host
+  limitation. See `docs/attestation.md`, `docs/chain.md`.
+- **Multi-replica behaviour test** (`internal/multireplica`):
+  two wired brokers against one Postgres — shared rate limit,
+  shared revocation, cross-host attestation — live-tested, no K8s
+  (no cluster in this VM). See `docs/ha.md`.
+- Overlap note: the unmerged v1.1 branch already built shared
+  idempotency / quotas / registry / SSF outbox and same-host
+  per-hop attestation, and v1.2 built the Postgres quota reserve,
+  provider revocation and IdP CAEP. v1.3 does **not** duplicate
+  those; it adds the three items above on main. Merging v1.1/v1.2
+  afterwards will need the same care as the v0.4x merges
+  (version reconciliation: v1.3.0 is the highest so far).
+
+## v1.1 (next, unmerged branches exist)
 
 - Shared idempotency store + shared quota counter (Postgres/Redis)
   so multi-replica ceilings are exact, not replicas × cap.

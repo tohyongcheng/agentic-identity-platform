@@ -5,6 +5,34 @@ Keep-a-Changelog style. Dates are in Asia/Singapore.
 
 ## [Unreleased]
 
+## [1.3.0] — 2026-12-05
+
+### Added
+- Shared rate limiter (`AIP_RATE_LIMIT_STORE=memory|postgres|redis`;
+  default postgres when `DATABASE_URL` is set): token buckets in
+  `rate_limit_buckets` (row-locked `SELECT ... FOR UPDATE` allow)
+  or Redis (one atomic Lua script). A per-agent ceiling is enforced
+  once across replicas, not once per replica. Both backends fail
+  closed on error. See `docs/rate-limiting.md`.
+- Shared revocation cache: revocations recorded in the
+  `revocations` table; every `Exchange` consults it, so a revoke
+  on one replica denies on every other — even one that missed the
+  SSF signal or whose store still shows the subject live. See
+  `docs/revocation.md`.
+- Cross-host per-hop attestation: `chain.VerifyAttested` attests
+  every hop; hops with an `attest_endpoint` are verified through
+  the SPIRE server (`AIP_ATTESTOR=spire-server` /
+  `AIP_REMOTE_ATTESTOR=spire-server`, spire-api-sdk v1.2.4: entry
+  exists + agent not banned + SVID unexpired) or a peer AIP server
+  (`AIP_REMOTE_ATTESTOR=http-peer`, `POST /v1/attest/remote`,
+  bearer `AIP_ATTEST_PEER_TOKEN`, no SVID bytes cross the wire).
+  See `docs/attestation.md`, `docs/chain.md`.
+- Multi-replica behaviour test (`internal/multireplica`): two
+  wired brokers against one Postgres — shared rate limit, shared
+  revocation, cross-host attestation. See `docs/ha.md`.
+- `Agent.AttestEndpoint`: the base URL of the AIP server that can
+  attest an agent on another host (empty = this host).
+
 ## [1.0.0] — 2026-12-05
 
 ### Added

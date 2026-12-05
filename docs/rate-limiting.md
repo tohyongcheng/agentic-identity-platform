@@ -55,11 +55,43 @@ happens with the defaults in place).
 
 `internal/ratelimit`: a thread-safe token bucket per key
 (`agent:<id>`, `grant:<id>`, `dest:<host>`), in-memory, refilled
-at `PerMinute/60` per second, capped at `Burst`. The limiter is
-per process: in a multi-replica deployment each replica enforces
-its own buckets, so the effective ceiling is roughly
-`replicas × limit`. A shared limiter (Redis / Postgres-backed)
-is a v1.0 item; do not claim a global ceiling until it lands.
+at `PerMinute/60` per second, capped at `Burst`.
+
+## Shared limiter (v1.3)
+
+The in-process limiter is the local-mode default. In server mode
+the broker wires a shared limiter so a per-agent ceiling is
+enforced once across replicas, not once per replica
+(`AIP_RATE_LIMIT_STORE=memory|postgres|redis`; default is
+postgres when `DATABASE_URL` is set, memory otherwise):
+
+- **Postgres** (`internal/ratelimit/postgres.go`, table
+  `rate_limit_buckets`): `Allow` runs in a transaction that locks
+  the bucket row (`SELECT ... FOR UPDATE`), so two replicas racing
+  on the last token cannot both succeed. No extra service beyond
+  the Postgres the platform already uses. This is the default
+  shared backend.
+- **Redis** (`internal/ratelimit/redis.go`, go-redis v9): the whole
+  refill-check-consume step is one Lua script, atomic by Redis's
+  single-threaded execution. Optional; use it when the deployment
+  already runs Redis (`AIP_REDIS_ADDR`, default
+  `127.0.0.1:6379`). Keys expire after 1h idle (a bucket idle that
+  long would be full on refill anyway).
+
+Both implement the `ratelimit.Limiter` interface, so the broker
+(`Broker.RateLimiter`) does not know which backend it uses. Both
+fail **closed** on a backend error: a shared limiter that silently
+stopped limiting would be worse than a denied call, and the denial
+is audited and metered like any other breach. Consequence: with a
+shared limiter, Postgres/Redis is on the request path — keep it
+healthy, or run the in-memory limiter and accept per-replica
+ceilings.
+
+Live-tested (`internal/ratelimit/shared_test.go`,
+`internal/multireplica`): 20 concurrent attempts across two
+limiter instances over one Postgres allow exactly 5 (burst);
+same over live Redis 7. Bucket refills verified over time on
+both backends.
 
 ## What is NOT limited yet
 
