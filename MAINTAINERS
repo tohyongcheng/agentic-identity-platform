@@ -1,0 +1,21 @@
+# Maintainers
+
+The people who can cut a release, merge to `main`, and sign tags.
+
+| Name | GitHub | Role |
+|---|---|---|
+| Toh Yong Cheng | [@tohyongcheng](https://github.com/tohyongcheng) | Creator / maintainer |
+
+## Release authority
+
+- Only a maintainer tags a release (`git tag -s vX.Y.Z`) and pushes
+  it. Tags are GPG-signed; the public key must be published on the
+  maintainer's GitHub profile.
+- Every commit carries a DCO sign-off (`Signed-off-by: Toh Yong
+  Cheng <tohyongcheng@gmail.com>`); see `CONTRIBUTING.md`.
+- Security reports go through `SECURITY.md`, not public issues.
+
+## Becoming a maintainer
+
+See `GOVERNANCE.md`. There is currently one maintainer; the
+governance doc describes how the role expands.

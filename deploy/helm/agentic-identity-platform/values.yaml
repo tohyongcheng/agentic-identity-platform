@@ -1,9 +1,12 @@
-# Helm chart skeleton (v0.1). Values are placeholders — flesh out with
-# your image, ingress, KMS and Postgres settings before production use.
+# Helm values for the Agentic Identity Platform (v1.0).
+# Production defaults: 2 replicas, PDB, probes, resource limits,
+# anti-affinity. TLS is terminated by the ingress by default
+# (ingress.tls); set tls.enabled to serve TLS in-process instead
+# (AIP_TLS_CERT / AIP_TLS_KEY from a Secret — see docs/tls.md).
 replicaCount: 2
 image:
   repository: ghcr.io/tohyongcheng/agentic-identity-platform
-  tag: "0.4.0"
+  tag: "1.0.0"
   pullPolicy: IfNotPresent
 service:
   type: ClusterIP
@@ -11,7 +14,38 @@ service:
 mode: server
 env:
   AIP_DEV_LOGIN: "false"
+  # DATABASE_URL is injected by the Postgres subchart / external secret.
+  # AIP_MASTER_KEY must come from a KMS-backed Secret, never from values.
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels: {app: agentic-identity-platform}
+          topologyKey: kubernetes.io/hostname
 ingress:
   enabled: false
+  className: ""
+  host: ""
+  # tls: set secretName to terminate TLS at the ingress.
+  tls:
+    enabled: false
+    secretName: ""
+tls:
+  # In-process TLS (v1.0): serve HTTPS directly from the pod.
+  # Requires a Secret with tls.crt / tls.key (see docs/tls.md).
+  enabled: false
+  secretName: ""
 postgres:
   enabled: true

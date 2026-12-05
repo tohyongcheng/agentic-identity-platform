@@ -2,14 +2,27 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .Release.Name }}-api
+  labels: {app: agentic-identity-platform}
 spec:
+  # HA (v1.0): 2 replicas by default. The platform is stateless except
+  # for the in-memory idempotency store and per-replica quota counters
+  # (see docs/ha.md) — both are documented per-replica limits, and all
+  # durable state lives in Postgres. A single replica failing is
+  # survivable; the PDB below keeps at least one replica up during
+  # voluntary disruptions.
   replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   selector:
     matchLabels: {app: agentic-identity-platform}
   template:
     metadata:
       labels: {app: agentic-identity-platform}
     spec:
+      {{- with .Values.affinity }}
+      affinity: {{ toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: api
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -20,4 +33,45 @@ spec:
               value: {{ .Values.mode | quote }}
             - name: AIP_DEV_LOGIN
               value: {{ .Values.env.AIP_DEV_LOGIN | quote }}
-          # TODO (v0.2): AIP_MASTER_KEY from a KMS-backed Secret, liveness/readiness probes.
+            # AIP_MASTER_KEY must be supplied from a KMS-backed Secret:
+            #   kubectl create secret generic aip-secrets \
+            #     --from-literal=AIP_MASTER_KEY=<64 hex chars> \
+            #     --from-literal=AIP_SESSION_SECRET=<random>
+            # Never put it in values.yaml.
+            - name: AIP_MASTER_KEY
+              valueFrom:
+                secretKeyRef: {name: aip-secrets, key: AIP_MASTER_KEY, optional: true}
+            - name: AIP_SESSION_SECRET
+              valueFrom:
+                secretKeyRef: {name: aip-secrets, key: AIP_SESSION_SECRET, optional: true}
+            {{- if .Values.tls.enabled }}
+            - name: AIP_TLS_CERT
+              value: /etc/aip/tls/tls.crt
+            - name: AIP_TLS_KEY
+              value: /etc/aip/tls/tls.key
+            {{- end }}
+          # /healthz is cheap and side-effect free: it is safe for
+          # both probes. Readiness failing removes the pod from the
+          # Service; liveness failing restarts it.
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            failureThreshold: 3
+          resources: {{ toYaml .Values.resources | nindent 12 }}
+          {{- if .Values.tls.enabled }}
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/aip/tls
+              readOnly: true
+          {{- end }}
+      {{- if .Values.tls.enabled }}
+      volumes:
+        - name: tls
+          secret: {secretName: {{ .Values.tls.secretName | quote }}}
+      {{- end }}

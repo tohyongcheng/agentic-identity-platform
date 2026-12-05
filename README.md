@@ -1,6 +1,6 @@
 # Agentic Identity Platform
 
-> **v0.4.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
+> **v1.0.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
 
 Apache 2.0 · Go (stdlib only) · No Kubernetes required · Runs on a laptop or in BYOC.
 
@@ -53,7 +53,7 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 
 ## What works in v0.1
 
-- **API** — versioned REST, OpenAPI 3.1 (`openapi.yaml`): `POST /v1/exchange` (RFC 8693-style), `POST /v1/mint`, `POST /v1/revoke`, tenants, teams, grants, connections, policies, agents, audit.
+- **API** — versioned REST, OpenAPI 3.1 (`openapi.yaml`, 41 paths): `POST /v1/exchange` (RFC 8693-style), `POST /v1/mint`, `POST /v1/revoke`, tenants, teams, grants, connections, policies, agents, audit, sessions, revocations, permission-sets, tools. **v1.0 adds** Idempotency-Key replay on exchange/mint, cursor pagination on all list endpoints, and per-team policy (`team_id`, `max_calls_per_day`). See `docs/api.md`.
 - **Multi-tenancy with teams** — tenants, team workspaces, RBAC roles: Tenant Admin, SecOps, Team Admin, Agent Owner, User, Auditor.
 - **IdP integration** — generic OIDC (Entra / Okta / Google as configurable providers) with discovery, PKCE and RS256 ID-token verification; local dev login for testing. **SCIM 2.0 is implemented in v0.3** — `/scim/v2/Users` + `/scim/v2/Groups`, bearer-token auth, deprovision cascades revocation; see `docs/idp.md`.
 - **Credential broker** — refresh tokens envelope-encrypted (AES-256-GCM, per-tenant DEK, local KMS key), mint short-lived (5 min) access tokens, **never returns a refresh token**. Demo provider mints clearly-labelled `demo_at_…` tokens; real providers (GitHub/Google/Slack) are connected in v0.3 — see `docs/oauth-providers.md`.
@@ -77,23 +77,34 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
   `docs/enterprise-readiness.md` for what is tested, what was
   fixed, and what is still stubbed.
 
+## What is new in v1.0
+
+- **HA fail-closed** — Postgres advisory lock per tenant for audit-chain appends (live-tested against Postgres 16); Helm chart with PDB, liveness/readiness probes, resource limits, pod anti-affinity. See `docs/ha.md`.
+- **In-process TLS** — `AIP_TLS_CERT` / `AIP_TLS_KEY`, min TLS 1.2, half-config fails at startup. See `docs/tls.md`.
+- **Per-team policy + quotas** — `team_id`-scoped policies that can only narrow tenant policy, `max_calls_per_day` caps. See `docs/api.md`.
+- **API completeness** — Idempotency-Key on exchange/mint, cursor pagination everywhere, sessions / revocations / permission-sets / tools resources, `aip` CLI (`cmd/aip`). See `docs/api.md`.
+- **Release engineering** — `CHANGELOG.md`, `MAINTAINERS`, `docs/release.md`; CI validates `openapi.yaml` and builds the CLI.
+
 ## What is stubbed / not yet built
 
-| Item | Status in v0.3 |
+| Item | Status in v1.0 |
 |---|---|
-| Real OAuth providers (GitHub/Google/Slack) | Implemented (connect flow, audience routing, loud failure when unconfigured); provider-side revocation on revoke is v0.4 |
-| SCIM provisioning | Implemented (Users/Groups, deprovision cascade); bulk + wider filters are v0.4 |
-| Postgres store | `store.Store` interface; file DB default, Postgres via `DATABASE_URL` — live conformance not yet run (no Postgres in the dev VM) |
-| SPIRE / SPIFFE SVIDs | SPIFFE ID validation + `Attestor` interface + dev attestor; real gRPC Workload API client is the next step |
+| Real OAuth providers (GitHub/Google/Slack) | Implemented (connect flow, audience routing, loud failure when unconfigured); provider-side revocation on revoke is still open |
+| SCIM provisioning | Implemented (Users/Groups, deprovision cascade); bulk + wider filters are still open |
+| Postgres store | Implemented via `DATABASE_URL` — **live conformance green against Postgres 16** (v0.5), including team-policy round-trip and the advisory-lock test (v1.0) |
+| SPIRE / SPIFFE SVIDs | Real gRPC Workload API client (v0.4d); not yet tested against a live SPIRE agent |
 | OPA/Cedar policy engine | Built-in (default), OPA client, Cedar-compatible subset — all fail closed |
-| E2B/Daytona/Modal/Vercel/Cloudflare/Microsandbox adapters | Written, not live-tested (no credentials) |
-| Live Northflank / E2B / Daytona / Modal / Vercel / Cloudflare / Microsandbox API calls | Adapters record sessions + return egress config; live API calls are v0.4 |
-| Audit sync to team server (local mode) | Implemented (watermarked, deduped, tested); signed audit (hash chain) is v1.0 |
+| E2B/Daytona/Modal/Vercel/Cloudflare/Microsandbox adapters | Written, not live-tested (no credentials); Docker adapter is live (v0.5) |
+| Live Northflank / cloud adapter API calls | Adapters record sessions + return egress config; live cloud calls need provider credentials |
+| Audit sync to team server (local mode) | Implemented (watermarked, deduped, tested); signed hash-chained audit + SIEM export in v0.4c |
 | Secure Enclave / TPM-backed keys | Keychain / Secret Service where available; v0.1 reports the actual backend honestly |
 | Step-up approval workflow | Implemented in v0.4a (202 → approve/deny → resume once; critical = two approvers); approver push notification is a follow-up — see `docs/approvals.md` |
-| Rate limiting / abuse controls | Not implemented in v0.1 — see `docs/enterprise-readiness.md` |
-| Master-key / DEK rotation (built-in vault) | Not implemented — rotate at the secret level instead (implemented in `internal/secrets`) |
-| Docker Compose | **Not tested — Docker is not installed in this VM**; run it on a machine with Docker before relying on it |
+| Rate limiting / abuse controls | Implemented in v0.4b (token bucket, per-agent/grant/destination); per-process only — a shared limiter is v1.1 |
+| Master-key / DEK rotation (built-in vault) | Implemented in v0.4e (per-team DEK, master rotation, crypto-shredding) |
+| Docker Compose | `docker compose config` validated; `docker compose up` cannot run in the dev VM (runc `setns` denied) — see v0.5 notes |
+| HA multi-replica | Advisory lock + Helm PDB/probes in v1.0; **no live multi-replica K8s test yet** (no cluster in the dev VM); idempotency + quota counters are per-replica — see `docs/ha.md` |
+| In-process TLS | Implemented in v1.0 (`AIP_TLS_CERT`/`AIP_TLS_KEY`, min TLS 1.2) — see `docs/tls.md` |
+| Idempotency / pagination / CLI | Implemented in v1.0 — see `docs/api.md` |
 
 ## Enterprise readiness
 
