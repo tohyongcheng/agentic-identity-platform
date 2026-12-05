@@ -216,6 +216,10 @@ type Metrics struct {
 	RateLimitBreaches  metric.Int64Counter
 	ProofVerifications metric.Int64Counter
 	ExceptionTokens    metric.Int64Counter
+	// RevocationLatency is the SSF/CAEP propagation latency
+	// (received - issued) in ms, by event type (v0.4d).
+	RevocationLatency  metric.Float64Histogram
+	SignalsTransmitted metric.Int64Counter
 }
 
 func newMetrics(m metric.Meter) (*Metrics, error) {
@@ -253,6 +257,8 @@ func newMetrics(m metric.Meter) (*Metrics, error) {
 		RateLimitBreaches:  mk("aip.rate_limit.breaches", "Rate-limit breaches by scope"),
 		ProofVerifications: mk("aip.proof.verifications", "Proof-token verifications by type and result"),
 		ExceptionTokens:    mk("aip.tokens.exceptions", "Exception-token mints by result"),
+		RevocationLatency:  mh("aip.revocation.latency", "SSF/CAEP revocation propagation latency", "ms"),
+		SignalsTransmitted: mk("aip.signals.transmitted", "SSF/CAEP signals transmitted by event type and result"),
 	}
 	return mt, err
 }
@@ -351,7 +357,7 @@ func otlpMetricOpts(cfg Config) []otlpmetrichttp.Option {
 }
 
 // Version is the platform version reported as service.version.
-const Version = "0.4.1"
+const Version = "0.4.2"
 
 func newLogger() *slog.Logger {
 	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))

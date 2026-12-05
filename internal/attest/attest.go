@@ -2,13 +2,12 @@
 // spec §5): SPIFFE IDs and SVIDs, behind an Attestor interface.
 //
 // Real SPIRE attestation is a gRPC Workload API call to a SPIRE agent
-// running on the same node. This package does NOT reimplement that
-// protocol in stdlib Go — SpireAttestor is an honest stub: it checks
-// the agent socket exists, validates the SPIFFE ID, and delegates the
-// actual SVID fetch to an injected WorkloadAPI client (a real gRPC
-// client is a documented next step; see docs/attestation.md). The
-// LocalAttestor is for development only and says so in every
-// attestation it produces.
+// running on the same node, implemented in spire.go (v0.4d) on the
+// free go-spiffe library. SpireAttestor delegates the SVID fetch to
+// an injected WorkloadAPI client; with a real SpireWorkloadAPI it
+// fetches a genuine X.509 SVID, and with api == nil it returns
+// ErrNotImplemented — it never invents an SVID. The LocalAttestor is
+// for development only and says so in every attestation it produces.
 //
 // What IS real here: SPIFFE ID validation (spiffe://trust-domain/path),
 // SVID shape/expiry handling, the Attestor interface, and broker
@@ -153,14 +152,26 @@ type WorkloadAPI interface {
 // SpireAttestor attests via a SPIRE agent. It validates the SPIFFE
 // ID, checks the agent socket exists (if a socket path is set), and
 // delegates the SVID fetch to api. With api == nil it returns
-// ErrNotImplemented — it never invents an SVID.
+// ErrNotImplemented — it never invents an SVID. With a real
+// SpireWorkloadAPI (v0.4d, see spire.go) it performs a real gRPC
+// Workload API call to the agent.
 type SpireAttestor struct {
 	SocketPath string
 	API        WorkloadAPI // nil => not implemented (honest stub)
 }
 
+// NewSpireAttestor returns an attestor backed by api.
+func NewSpireAttestor(api WorkloadAPI, socketPath string) *SpireAttestor {
+	return &SpireAttestor{SocketPath: socketPath, API: api}
+}
+
 func NewSpireAttestorFromEnv() *SpireAttestor {
-	return &SpireAttestor{SocketPath: os.Getenv("SPIRE_AGENT_SOCKET")}
+	socket := os.Getenv("SPIRE_AGENT_SOCKET")
+	if socket == "" {
+		socket = DefaultSpireSocket
+	}
+	api := NewSpireWorkloadAPI(socket)
+	return &SpireAttestor{SocketPath: socket, API: api}
 }
 
 func (a *SpireAttestor) Name() string { return "spire" }

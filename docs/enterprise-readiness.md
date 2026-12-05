@@ -96,7 +96,8 @@ See the test files for the full list; headline coverage:
 |---|---|---|
 | SCIM provisioning | **Implemented in v0.3** (Users/Groups, bearer token, group → role, deprovision cascades revocation; tested incl. live smoke test) | Wire your IdP to `/scim/v2/`; still missing: bulk, wider filters, ETags (v0.4) |
 | Postgres store | JSON file store (0600); Postgres in compose is for v0.2 | Swap the store behind its interface; test durability, backup/restore, migrations |
-| SPIRE / SPIFFE SVIDs | SPIFFE IDs are modelled as strings; no attestation | Deploy SPIRE, test attestation (image, node, namespace) and SVID rotation |
+| SPIRE / SPIFFE SVIDs | **Implemented in v0.4d** (real go-spiffe gRPC Workload API client, SVID rotation watcher; tested fail-closed, live smoke test) | Deploy a real SPIRE agent and test against it — no live agent exists in the dev VM, so the client has not yet talked to a real agent |
+| SSF/CAEP revocation | **Implemented in v0.4d** (signed SETs, revocation cache, latency measurement; live smoke test: 68µs in-process) | Configure `AIP_SSF_SECRET` + receivers; retry queue and persistent jti replay store are v0.5 |
 | Real OAuth providers | **Implemented in v0.3** (GitHub/Google/Slack; connect flow, audience routing, loud failure when unconfigured; tested against fake token servers + live smoke test) | Connect a real provider in staging; test refresh, scope-down, revocation at the provider (provider-side revocation on revoke is v0.4) |
 | OPA / Cedar PDP | Built-in rule engine, AuthZEN-shaped decisions | Swap in OPA/Cedar behind the PDP interface; test policy-as-code in CI |
 | E2B / Daytona / Modal / Vercel / Cloudflare / Microsandbox adapters | **Implemented in v0.3** (honest not-configured pattern; no live API calls claimed) | Live provisioning + conformance test per provider (v0.4); verify the egress control cannot be bypassed (direct IP, DNS, IPv6) |

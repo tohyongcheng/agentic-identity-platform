@@ -197,3 +197,22 @@ func (p *Provider) RecordExceptionToken(ctx context.Context, result string) {
 	}
 	p.metrics.ExceptionTokens.Add(ctx, 1, metric.WithAttributes(Attr("aip.result", result)))
 }
+
+// RecordRevocationLatency records one SSF/CAEP propagation latency
+// measurement (v0.4d). eventType is the CAEP event type; dur is
+// received - issued.
+func (p *Provider) RecordRevocationLatency(ctx context.Context, eventType string, dur time.Duration) {
+	if p == nil || p.metrics == nil {
+		return
+	}
+	p.metrics.RevocationLatency.Record(ctx, float64(dur.Milliseconds()),
+		metric.WithAttributes(Attr("aip.event_type", eventType)))
+}
+
+// RecordSignalTransmitted records one signal transmission outcome.
+func (p *Provider) RecordSignalTransmitted(ctx context.Context, eventType, result string) {
+	if p == nil || p.metrics == nil {
+		return
+	}
+	p.metrics.SignalsTransmitted.Add(ctx, 1, metric.WithAttributes(Attr("aip.event_type", eventType), Attr("aip.result", result)))
+}

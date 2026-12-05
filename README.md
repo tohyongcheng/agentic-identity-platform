@@ -1,6 +1,6 @@
 # Agentic Identity Platform
 
-> **v0.4.1.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
+> **v0.4.2.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
 
 Apache 2.0 · Go (stdlib only) · No Kubernetes required · Runs on a laptop or in BYOC.
 
@@ -39,10 +39,17 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
   real Postgres — see `docs/postgres.md`.
 - **SPIRE / SVID attestation** — `internal/attest`: SPIFFE ID
   validation, an `Attestor` interface, a dev-only `LocalAttestor`,
-  and a `SpireAttestor` stub (honest: no gRPC Workload API client
-  yet). The broker enforces attestation when an attestor is
-  configured; `/v1/attest` attests one agent. See
-  `docs/attestation.md`.
+  and a real SPIRE Workload API gRPC client (v0.4d, go-spiffe
+  v2.6.0, free) that fetches genuine X.509 SVIDs and fails closed
+  when the agent is unreachable; `SVIDCache` watches for rotation.
+  The broker enforces attestation when an attestor is configured;
+  `/v1/attest` attests one agent. See `docs/attestation.md`.
+- **SSF/CAEP revocation signals** — `internal/signals` (v0.4d):
+  every broker revoke transmits a signed CAEP event to local
+  consumers and HTTP receivers; `POST /v1/signals/receive`
+  verifies and applies inbound signals idempotently;
+  `GET /v1/signals/latency` reports measured propagation latency
+  against the 10s target. See `docs/revocation.md`.
 - **PDP option** — `AIP_PDP=builtin|opa|cedar`: built-in engine
   (default), OPA over HTTP (free, Apache 2.0), or a labelled
   Cedar-compatible subset. All fail closed. See `docs/pdp.md`.
@@ -85,7 +92,8 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 | Real OAuth providers (GitHub/Google/Slack) | Implemented (connect flow, audience routing, loud failure when unconfigured); provider-side revocation on revoke is v0.4 |
 | SCIM provisioning | Implemented (Users/Groups, deprovision cascade); bulk + wider filters are v0.4 |
 | Postgres store | `store.Store` interface; file DB default, Postgres via `DATABASE_URL` — live conformance not yet run (no Postgres in the dev VM) |
-| SPIRE / SPIFFE SVIDs | SPIFFE ID validation + `Attestor` interface + dev attestor; real gRPC Workload API client is the next step |
+| SPIRE / SPIFFE SVIDs | Real gRPC Workload API client (go-spiffe v2.6.0, v0.4d); not yet tested against a live SPIRE agent (no agent in the dev VM) |
+| SSF/CAEP revocation | Implemented (v0.4d): signed SETs, revocation cache, latency measurement; no retry queue, no persistent jti replay store yet |
 | OPA/Cedar policy engine | Built-in (default), OPA client, Cedar-compatible subset — all fail closed |
 | E2B/Daytona/Modal/Vercel/Cloudflare/Microsandbox adapters | Written, not live-tested (no credentials) |
 | Live Northflank / E2B / Daytona / Modal / Vercel / Cloudflare / Microsandbox API calls | Adapters record sessions + return egress config; live API calls are v0.4 |
@@ -151,7 +159,8 @@ curl -s -b cookies.txt -H 'Content-Type: application/json' \
 cmd/server          API + UI server (server and local modes)
 cmd/aipd            laptop local daemon (thin wrapper, localhost only)
 internal/store      Store interface + in-memory DB + Postgres store (pgx)
-internal/attest     SPIFFE ID validation + Attestor interface (local / SPIRE stub)
+internal/attest     SPIFFE ID validation + Attestor interface (local / real SPIRE gRPC client) + SVID rotation cache
+internal/signals    SSF/CAEP revocation signals (signed SETs, hub, revocation cache, latency stats)
 internal/policy     built-in PDP + OPA client + Cedar-subset PDP
 internal/store      tenants/teams/users/agents/grants/connections/policies/audit
 internal/vault      AES-256-GCM envelope encryption
