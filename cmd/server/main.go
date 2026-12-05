@@ -13,6 +13,9 @@
 // AIP_SLACK_CLIENT_ID/SECRET, AIP_OAUTH_REDIRECT_URL,
 // AIP_SCIM_TOKEN, AIP_SCIM_TENANT_ID, AIP_TEAM_SERVER,
 // AIP_TEAM_SERVER_TOKEN, AIP_SYNC_TOKEN,
+// AIP_DPOP_KEY (base64 32-byte Ed25519 seed; ephemeral per process
+// when unset), AIP_PROOF_ENFORCE (true = require a DPoP proof on
+// every exchange),
 // NORTHFLANK_API_URL, NORTHFLANK_EGRESS_PROXY_URL, NORTHFLANK_API_TOKEN,
 // DATABASE_URL (Postgres store; empty = file store), AIP_PDP
 // (builtin|opa|cedar), AIP_OPA_URL, AIP_CEDAR_POLICIES (file),
@@ -22,6 +25,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"flag"
 	"fmt"
 	"log"
@@ -42,6 +46,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/oauthproviders"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/proof"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/scim"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
@@ -252,6 +257,44 @@ func main() {
 		log.Printf("pdp: %s", pdp.Name())
 	}
 	br.PDP = pdp
+
+	// DPoP proof tokens (v0.4b, spec §5): one Ed25519 keypair mints
+	// the proofs the broker issues and verifies the proofs the
+	// gateway presents. AIP_DPOP_KEY is a base64 32-byte seed for
+	// a stable key across restarts; unset means an ephemeral
+	// keypair (proofs verify within this process only — fine,
+	// they live ≤60s). AIP_PROOF_ENFORCE=true requires a proof on
+	// every exchange; default off, so existing gateway clients
+	// keep working while they adopt proofs. The gateway always
+	// verifies the broker-issued proof before injecting a token.
+	{
+		var dpop *proof.DPoP
+		var err error
+		if seedB64 := os.Getenv("AIP_DPOP_KEY"); seedB64 != "" {
+			seed, derr := base64.StdEncoding.DecodeString(seedB64)
+			if derr != nil {
+				seed, derr = base64.RawURLEncoding.DecodeString(seedB64)
+			}
+			if derr != nil {
+				log.Fatalf("AIP_DPOP_KEY: %v", derr)
+			}
+			dpop, err = proof.NewDPoPFromSeed(seed)
+			if err != nil {
+				log.Fatalf("AIP_DPOP_KEY: %v", err)
+			}
+			log.Printf("dpop: key from AIP_DPOP_KEY (stable across restarts)")
+		} else {
+			dpop, err = proof.NewDPoP()
+			if err != nil {
+				log.Fatalf("dpop: %v", err)
+			}
+			log.Printf("dpop: ephemeral keypair (proofs verify within this process only)")
+		}
+		br.ProofIssuer = dpop
+		br.ProofVerifier = dpop
+		br.EnforceProof = env("AIP_PROOF_ENFORCE", "false") == "true"
+		log.Printf("dpop: proof enforcement on exchange: %v", br.EnforceProof)
+	}
 
 	// Attestor selection (v0.2): "" = none (v0.1 behaviour),
 	// "local" = dev attestor (labelled, not real attestation),

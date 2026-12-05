@@ -149,9 +149,28 @@ CREATE TABLE IF NOT EXISTS policies (
   allowed_hosts JSONB NOT NULL DEFAULT '[]', denied_tools JSONB NOT NULL DEFAULT '[]',
   high_impact_tools JSONB NOT NULL DEFAULT '[]', max_calls_per_session INT NOT NULL DEFAULT 0,
   single_approver_critical BOOLEAN NOT NULL DEFAULT FALSE,
+  rate_limit_per_minute INT NOT NULL DEFAULT 0, rate_limit_burst INT NOT NULL DEFAULT 0,
+  rate_limit_per_grant_per_minute INT NOT NULL DEFAULT 0,
+  rate_limit_per_destination_per_minute INT NOT NULL DEFAULT 0,
   enabled BOOLEAN NOT NULL DEFAULT TRUE
 );
 ALTER TABLE policies ADD COLUMN IF NOT EXISTS single_approver_critical BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE policies ADD COLUMN IF NOT EXISTS rate_limit_per_minute INT NOT NULL DEFAULT 0;
+ALTER TABLE policies ADD COLUMN IF NOT EXISTS rate_limit_burst INT NOT NULL DEFAULT 0;
+ALTER TABLE policies ADD COLUMN IF NOT EXISTS rate_limit_per_grant_per_minute INT NOT NULL DEFAULT 0;
+ALTER TABLE policies ADD COLUMN IF NOT EXISTS rate_limit_per_destination_per_minute INT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS token_exceptions (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
+  agent_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', grant_id TEXT NOT NULL,
+  audience TEXT NOT NULL DEFAULT '', scopes JSONB NOT NULL DEFAULT '[]',
+  justification TEXT NOT NULL DEFAULT '', review_by TIMESTAMPTZ NOT NULL,
+  dpop_bound BOOLEAN NOT NULL DEFAULT FALSE, public_key_x TEXT NOT NULL DEFAULT '',
+  token_hash TEXT NOT NULL DEFAULT '', expires_at TIMESTAMPTZ NOT NULL,
+  revoked BOOLEAN NOT NULL DEFAULT FALSE, created_by TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_token_exceptions_agent ON token_exceptions(agent_id);
+CREATE INDEX IF NOT EXISTS idx_token_exceptions_session ON token_exceptions(session_id);
 CREATE TABLE IF NOT EXISTS approvals (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), team_id TEXT NOT NULL DEFAULT '',
   agent_id TEXT NOT NULL, user_id TEXT NOT NULL, grant_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '',
@@ -587,10 +606,10 @@ func (s *PostgresStore) PutPolicy(p *Policy) error {
 		return errNil("policy")
 	}
 	return s.q.Exec(s.ctx(),
-		`INSERT INTO policies (id, tenant_id, name, agent_id, allowed_tools, allowed_hosts, denied_tools, high_impact_tools, max_calls_per_session, single_approver_critical, enabled)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, name=EXCLUDED.name, agent_id=EXCLUDED.agent_id, allowed_tools=EXCLUDED.allowed_tools, allowed_hosts=EXCLUDED.allowed_hosts, denied_tools=EXCLUDED.denied_tools, high_impact_tools=EXCLUDED.high_impact_tools, max_calls_per_session=EXCLUDED.max_calls_per_session, single_approver_critical=EXCLUDED.single_approver_critical, enabled=EXCLUDED.enabled`,
-		p.ID, p.TenantID, p.Name, p.AgentID, jsonArg(p.AllowedTools), jsonArg(p.AllowedHosts), jsonArg(p.DeniedTools), jsonArg(p.HighImpactTools), p.MaxCallsPerSession, p.SingleApproverCritical, p.Enabled)
+		`INSERT INTO policies (id, tenant_id, name, agent_id, allowed_tools, allowed_hosts, denied_tools, high_impact_tools, max_calls_per_session, single_approver_critical, rate_limit_per_minute, rate_limit_burst, rate_limit_per_grant_per_minute, rate_limit_per_destination_per_minute, enabled)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, name=EXCLUDED.name, agent_id=EXCLUDED.agent_id, allowed_tools=EXCLUDED.allowed_tools, allowed_hosts=EXCLUDED.allowed_hosts, denied_tools=EXCLUDED.denied_tools, high_impact_tools=EXCLUDED.high_impact_tools, max_calls_per_session=EXCLUDED.max_calls_per_session, single_approver_critical=EXCLUDED.single_approver_critical, rate_limit_per_minute=EXCLUDED.rate_limit_per_minute, rate_limit_burst=EXCLUDED.rate_limit_burst, rate_limit_per_grant_per_minute=EXCLUDED.rate_limit_per_grant_per_minute, rate_limit_per_destination_per_minute=EXCLUDED.rate_limit_per_destination_per_minute, enabled=EXCLUDED.enabled`,
+		p.ID, p.TenantID, p.Name, p.AgentID, jsonArg(p.AllowedTools), jsonArg(p.AllowedHosts), jsonArg(p.DeniedTools), jsonArg(p.HighImpactTools), p.MaxCallsPerSession, p.SingleApproverCritical, p.RateLimitPerMinute, p.RateLimitBurst, p.RateLimitPerGrantPerMinute, p.RateLimitPerDestinationPerMin, p.Enabled)
 }
 
 func policyFromRow(row map[string]any) *Policy {
@@ -598,10 +617,14 @@ func policyFromRow(row map[string]any) *Policy {
 		AgentID: strVal(row, "agent_id"), AllowedTools: strSliceVal(row, "allowed_tools"),
 		AllowedHosts: strSliceVal(row, "allowed_hosts"), DeniedTools: strSliceVal(row, "denied_tools"),
 		HighImpactTools: strSliceVal(row, "high_impact_tools"), MaxCallsPerSession: intVal(row, "max_calls_per_session"),
-		SingleApproverCritical: boolVal(row, "single_approver_critical"), Enabled: boolVal(row, "enabled")}
+		SingleApproverCritical: boolVal(row, "single_approver_critical"),
+		RateLimitPerMinute:     intVal(row, "rate_limit_per_minute"), RateLimitBurst: intVal(row, "rate_limit_burst"),
+		RateLimitPerGrantPerMinute:    intVal(row, "rate_limit_per_grant_per_minute"),
+		RateLimitPerDestinationPerMin: intVal(row, "rate_limit_per_destination_per_minute"),
+		Enabled:                       boolVal(row, "enabled")}
 }
 
-const policyCols = `id, tenant_id, name, agent_id, allowed_tools, allowed_hosts, denied_tools, high_impact_tools, max_calls_per_session, single_approver_critical, enabled`
+const policyCols = `id, tenant_id, name, agent_id, allowed_tools, allowed_hosts, denied_tools, high_impact_tools, max_calls_per_session, single_approver_critical, rate_limit_per_minute, rate_limit_burst, rate_limit_per_grant_per_minute, rate_limit_per_destination_per_minute, enabled`
 
 func (s *PostgresStore) Policy(id string) (*Policy, bool) {
 	row, err := s.q.QueryRow(s.ctx(), `SELECT `+policyCols+` FROM policies WHERE id=$1`, id)
@@ -710,6 +733,57 @@ func (s *PostgresStore) Session(id string) (*Session, bool) {
 	return &Session{ID: strVal(row, "id"), AgentID: strVal(row, "agent_id"), TenantID: strVal(row, "tenant_id"),
 		UserID: strVal(row, "user_id"), CreatedAt: timeVal(row, "created_at"), ExpiresAt: timeVal(row, "expires_at"),
 		Revoked: boolVal(row, "revoked"), CallCount: intVal(row, "call_count")}, true
+}
+
+// --- token exceptions (v0.4b, spec §10) ---
+
+func (s *PostgresStore) PutTokenException(e *TokenException) error {
+	if e == nil || e.ID == "" {
+		return errNil("token exception")
+	}
+	return s.q.Exec(s.ctx(),
+		`INSERT INTO token_exceptions (id, tenant_id, agent_id, session_id, grant_id, audience, scopes, justification, review_by, dpop_bound, public_key_x, token_hash, expires_at, revoked, created_by, created_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, agent_id=EXCLUDED.agent_id, session_id=EXCLUDED.session_id, grant_id=EXCLUDED.grant_id, audience=EXCLUDED.audience, scopes=EXCLUDED.scopes, justification=EXCLUDED.justification, review_by=EXCLUDED.review_by, dpop_bound=EXCLUDED.dpop_bound, public_key_x=EXCLUDED.public_key_x, token_hash=EXCLUDED.token_hash, expires_at=EXCLUDED.expires_at, revoked=EXCLUDED.revoked, created_by=EXCLUDED.created_by, created_at=EXCLUDED.created_at`,
+		e.ID, e.TenantID, e.AgentID, e.SessionID, e.GrantID, e.Audience, jsonArg(e.Scopes), e.Justification, e.ReviewBy, e.DPoPBound, e.PublicKeyX, e.TokenHash, e.ExpiresAt, e.Revoked, e.CreatedBy, e.CreatedAt)
+}
+
+func tokenExceptionFromRow(row map[string]any) *TokenException {
+	return &TokenException{ID: strVal(row, "id"), TenantID: strVal(row, "tenant_id"), AgentID: strVal(row, "agent_id"),
+		SessionID: strVal(row, "session_id"), GrantID: strVal(row, "grant_id"), Audience: strVal(row, "audience"),
+		Scopes: strSliceVal(row, "scopes"), Justification: strVal(row, "justification"),
+		ReviewBy: timeVal(row, "review_by"), DPoPBound: boolVal(row, "dpop_bound"),
+		PublicKeyX: strVal(row, "public_key_x"), TokenHash: strVal(row, "token_hash"),
+		ExpiresAt: timeVal(row, "expires_at"), Revoked: boolVal(row, "revoked"),
+		CreatedBy: strVal(row, "created_by"), CreatedAt: timeVal(row, "created_at")}
+}
+
+const tokenExceptionCols = `id, tenant_id, agent_id, session_id, grant_id, audience, scopes, justification, review_by, dpop_bound, public_key_x, token_hash, expires_at, revoked, created_by, created_at`
+
+func (s *PostgresStore) TokenException(id string) (*TokenException, bool) {
+	row, err := s.q.QueryRow(s.ctx(), `SELECT `+tokenExceptionCols+` FROM token_exceptions WHERE id=$1`, id)
+	if err != nil {
+		return nil, false
+	}
+	return tokenExceptionFromRow(row), true
+}
+
+func (s *PostgresStore) ListTokenExceptions(tenantID string) []*TokenException {
+	var rows []map[string]any
+	var err error
+	if tenantID == "" {
+		rows, err = s.q.Query(s.ctx(), `SELECT `+tokenExceptionCols+` FROM token_exceptions ORDER BY id`)
+	} else {
+		rows, err = s.q.Query(s.ctx(), `SELECT `+tokenExceptionCols+` FROM token_exceptions WHERE tenant_id=$1 ORDER BY id`, tenantID)
+	}
+	if err != nil {
+		return nil
+	}
+	var out []*TokenException
+	for _, row := range rows {
+		out = append(out, tokenExceptionFromRow(row))
+	}
+	return out
 }
 
 // --- leases (value is never persisted, matching the in-memory store) ---

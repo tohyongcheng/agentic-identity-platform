@@ -103,10 +103,10 @@ See the test files for the full list; headline coverage:
 | Live Northflank API calls | Adapter records the session + returns the egress proxy URL; API calls are v0.2 | Test against a real Northflank BYOC cluster; verify the proxy cannot be bypassed (direct IP, DNS, IPv6) |
 | Audit sync from local mode | **Implemented in v0.3** (watermarked, at-least-once, deduped; tested incl. offline → retry + live smoke test) | Signed audit (hash chain / WORM) is v1.0; until then a compromised laptop could forge events — treat the team-server log as transport-trusted only |
 | Docker Compose | **Not tested — Docker is not installed in this VM** | Run `docker compose up --build` on a machine with Docker and re-run the E2E suite against it |
-| Rate limiting / abuse controls | Not implemented in v0.1 | Add per-agent / per-tenant rate limits and abuse detection before exposing the API beyond a trusted network |
+| Rate limiting / abuse controls | **Implemented in v0.4b** (per-agent 60/min, per-grant 30/min, per-destination 20/min token buckets; breach = 429 + Retry-After + audit + metric; see `docs/rate-limiting.md`) | Multi-replica ceiling is per-replica (shared limiter is v1.0); SCIM/OIDC/approval endpoints have no rate limit yet |
 | Master-key / DEK rotation | Not implemented in the built-in vault | Rotate at the secret level (implemented) or point the vault at a KMS/HSM; test re-encryption |
 | TLS termination | Server serves plain HTTP in v0.1 | Run behind TLS (reverse proxy / ingress) in every non-local deployment |
-| Bearer replay within TTL | A minted token is a bearer token for its 300s TTL; replay is not detected by the broker | Mitigation in place: the token is held by the gateway only, never handed to the agent. For stronger guarantees, bind tokens with DPoP / WIMSE proof tokens (roadmap) |
+| Bearer replay within TTL | **Mitigated in v0.4b:** the gateway verifies a DPoP proof bound to method/URL/token-hash before injecting (see `docs/proof-tokens.md`); presented-proof enforcement on Exchange is opt-in (`AIP_PROOF_ENFORCE=true`). A bearer token with no proof still replays within its 300s TTL if the gateway is bypassed — keep the gateway as the only egress path | Enable `AIP_PROOF_ENFORCE=true` once gateway clients present proofs; WIMSE proof tokens are the v1.0 step |
 
 ## Known v0.1 boundaries (documented, not hidden)
 

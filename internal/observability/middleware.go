@@ -168,3 +168,32 @@ func (p *Provider) RecordAdapter(ctx context.Context, adapter, operation, result
 	}
 	p.metrics.AdapterOps.Add(ctx, 1, metric.WithAttributes(Adapter(adapter), Operation(operation), Attr("aip.result", result)))
 }
+
+// RecordRateLimitBreach records a rate-limit breach. The scope is
+// agent/grant/destination; the key itself is never recorded (it
+// contains IDs) — only the scope and the configured limit.
+func (p *Provider) RecordRateLimitBreach(ctx context.Context, scope string, limitPerMinute int) {
+	if p == nil || p.metrics == nil {
+		return
+	}
+	p.metrics.RateLimitBreaches.Add(ctx, 1, metric.WithAttributes(
+		Attr("aip.scope", scope), Attr("aip.limit_per_minute", strconv.Itoa(limitPerMinute))))
+}
+
+// RecordProofVerification records a proof-token verification
+// outcome by token type (DPoP) and result (allow/deny).
+func (p *Provider) RecordProofVerification(ctx context.Context, proofType, result string) {
+	if p == nil || p.metrics == nil {
+		return
+	}
+	p.metrics.ProofVerifications.Add(ctx, 1, metric.WithAttributes(
+		Attr("aip.proof_type", proofType), Attr("aip.result", result)))
+}
+
+// RecordExceptionToken records an exception-token mint.
+func (p *Provider) RecordExceptionToken(ctx context.Context, result string) {
+	if p == nil || p.metrics == nil {
+		return
+	}
+	p.metrics.ExceptionTokens.Add(ctx, 1, metric.WithAttributes(Attr("aip.result", result)))
+}

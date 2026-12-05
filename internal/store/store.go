@@ -111,7 +111,15 @@ type Policy struct {
 	// distinct approvers (spec §7, docs/approvals.md).
 	SingleApproverCritical bool `json:"single_approver_critical,omitempty"`
 	MaxCallsPerSession     int  `json:"max_calls_per_session"`
-	Enabled                bool `json:"enabled"`
+	// Rate limits (spec §10, v0.4b). Zero = unset: the platform
+	// default applies, and a policy can only narrow it, never
+	// widen it (ratelimit.Resolve). Per-minute sustained rate;
+	// Burst is how many calls may land at once.
+	RateLimitPerMinute            int  `json:"rate_limit_per_minute,omitempty"`
+	RateLimitBurst                int  `json:"rate_limit_burst,omitempty"`
+	RateLimitPerGrantPerMinute    int  `json:"rate_limit_per_grant_per_minute,omitempty"`
+	RateLimitPerDestinationPerMin int  `json:"rate_limit_per_destination_per_minute,omitempty"`
+	Enabled                       bool `json:"enabled"`
 }
 
 // ApprovalStatus is the lifecycle of a step-up approval (spec §7,
@@ -191,6 +199,34 @@ type Session struct {
 	CallCount int       `json:"call_count"`
 }
 
+// TokenException is a documented exception to "the agent never
+// holds a token" (spec §2, §10): a CLI/SDK that cannot work
+// through the gateway proxy may hold a short-lived token, but
+// only under these rules — 5–15 min TTL, scopes narrowed at mint
+// to a subset of the grant, DPoP-bound where the caller supplies
+// a public key, mint logged, auto-revoked on session end, and
+// listed in the agent registry (GET /v1/tokens/exceptions).
+// The token VALUE is never persisted — only its hash, so a
+// stolen store cannot replay it.
+type TokenException struct {
+	ID            string    `json:"id"`
+	TenantID      string    `json:"tenant_id"`
+	AgentID       string    `json:"agent_id"`
+	SessionID     string    `json:"session_id"`
+	GrantID       string    `json:"grant_id"`
+	Audience      string    `json:"audience"`
+	Scopes        []string  `json:"scopes"` // narrowed subset of the grant's permissions
+	Justification string    `json:"justification"`
+	ReviewBy      time.Time `json:"review_by"` // exception must be re-justified by this date
+	DPoPBound     bool      `json:"dpop_bound"`
+	PublicKeyX    string    `json:"public_key_x,omitempty"` // base64url Ed25519 public key, when DPoP-bound
+	TokenHash     string    `json:"-"`                      // SHA-256 of the token value; never the value
+	ExpiresAt     time.Time `json:"expires_at"`
+	Revoked       bool      `json:"revoked"`
+	CreatedBy     string    `json:"created_by"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
 type DB struct {
 	mu          sync.RWMutex
 	path        string
@@ -204,6 +240,9 @@ type DB struct {
 	Audit       []*AuditEvent          `json:"audit"`
 	Sessions    map[string]*Session    `json:"sessions"`
 	Approvals   map[string]*Approval   `json:"approvals,omitempty"`
+	// Token exceptions (v0.4b, spec §10): documented, short-lived
+	// tokens a CLI/SDK may hold. The token VALUE is never stored.
+	TokenExceptions map[string]*TokenException `json:"token_exceptions,omitempty"`
 	// Dynamic machine secrets: leaseID -> secret (in-memory only, never persisted).
 	Leases map[string]*Lease `json:"-"`
 }
@@ -222,7 +261,7 @@ func New(path string) *DB {
 	return &DB{path: path,
 		Tenants: map[string]*Tenant{}, Teams: map[string]*Team{}, Users: map[string]*User{},
 		Agents: map[string]*Agent{}, Grants: map[string]*Grant{}, Connections: map[string]*Connection{},
-		Policies: map[string]*Policy{}, Sessions: map[string]*Session{}, Approvals: map[string]*Approval{}, Leases: map[string]*Lease{}}
+		Policies: map[string]*Policy{}, Sessions: map[string]*Session{}, Approvals: map[string]*Approval{}, TokenExceptions: map[string]*TokenException{}, Leases: map[string]*Lease{}}
 }
 
 func (db *DB) Save() error {
@@ -284,6 +323,9 @@ func (db *DB) Load() error {
 	}
 	if tmp.Approvals != nil {
 		db.Approvals = tmp.Approvals
+	}
+	if tmp.TokenExceptions != nil {
+		db.TokenExceptions = tmp.TokenExceptions
 	}
 	if tmp.Audit != nil {
 		db.Audit = tmp.Audit

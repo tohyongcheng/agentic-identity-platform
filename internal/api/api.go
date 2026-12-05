@@ -290,6 +290,13 @@ func (s *Server) Exchange(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		var rl *broker.RateLimitError
+		if errors.As(err, &rl) {
+			// v0.4b: a rate-limit breach is 429, not 403 — the
+			// caller may retry after Retry-After seconds.
+			writeRateLimitErr(w, err)
+			return
+		}
 		writeErr(w, 403, "exchange_denied", err.Error())
 		return
 	}
@@ -417,7 +424,10 @@ func (s *Server) GatewayCall(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "grant_not_found", "grant not found")
 		return
 	}
-	exchangeReq := broker.ExchangeRequest{AgentID: body.AgentID, SessionID: body.SessionID, GrantID: body.GrantID, Audience: body.Audience, Tool: body.Tool, Arguments: body.Arguments, ApprovalID: body.ApprovalID}
+	exchangeReq := broker.ExchangeRequest{AgentID: body.AgentID, SessionID: body.SessionID, GrantID: body.GrantID, Audience: body.Audience, Tool: body.Tool, Arguments: body.Arguments, ApprovalID: body.ApprovalID,
+		// v0.4b: describe the downstream call so the broker can
+		// mint a DPoP proof bound to it.
+		DownstreamMethod: body.Method, DownstreamURL: body.URL}
 	if body.ApprovalID == "" {
 		dec := s.pdp().Evaluate(s.policiesFor(grant.TenantID), policy.Request{AgentID: body.AgentID, SessionID: body.SessionID, TenantID: grant.TenantID, GrantID: grant.ID, Tool: body.Tool, Destination: body.Audience})
 		if dec.Decision == policy.StepUp {
@@ -451,10 +461,41 @@ func (s *Server) GatewayCall(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		var rl *broker.RateLimitError
+		if errors.As(err, &rl) {
+			writeRateLimitErr(w, err)
+			return
+		}
 		writeErr(w, 403, "exchange_denied", err.Error())
 		return
 	}
-	status, respBody, err := gateway.CallCheckedContext(r.Context(), s.Obs, http.DefaultClient, body.Method, body.URL, body.Audience, ex.AccessToken, body.Placeholder)
+	// Per-destination ceiling (v0.4b): the exchange already
+	// enforced agent + grant limits; the destination limit is
+	// checked here, before any upstream traffic.
+	if err := s.Broker.DestinationRateLimit(grant, body.Audience); err != nil {
+		if writeRateLimitErr(w, err) {
+			return
+		}
+		writeErr(w, 403, "exchange_denied", err.Error())
+		return
+	}
+	var status int
+	var respBody []byte
+	if ex.DPoPProof != "" {
+		// v0.4b: the broker bound this token to the downstream
+		// call with a DPoP proof — the gateway verifies the proof
+		// before injecting the token. A stolen bearer token alone
+		// does not replay. The issuer's public half is the
+		// verifier here (Verify only needs the public key).
+		status, respBody, err = gateway.CallCheckedWithProof(r.Context(), s.Obs, http.DefaultClient, body.Method, body.URL, body.Audience, ex.AccessToken, body.Placeholder, ex.DPoPProof, s.Broker.ProofIssuer)
+		if err != nil {
+			s.DB.AuditAppend(&store.AuditEvent{ID: NewID("evt"), Timestamp: time.Now(), TenantID: grant.TenantID, Actor: body.AgentID, GrantID: grant.ID, Action: "gateway_call", Tool: body.Tool, Destination: body.Audience, Decision: "deny", Detail: "proof verification failed: " + err.Error()})
+			writeErr(w, 403, "proof_verification_failed", err.Error())
+			return
+		}
+	} else {
+		status, respBody, err = gateway.CallCheckedContext(r.Context(), s.Obs, http.DefaultClient, body.Method, body.URL, body.Audience, ex.AccessToken, body.Placeholder)
+	}
 	if err != nil {
 		writeErr(w, 502, "upstream_failed", err.Error())
 		return
@@ -855,6 +896,19 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/exchange", s.Exchange)
 	mux.HandleFunc("/v1/mint", s.Mint)
 	mux.HandleFunc("/v1/revoke", s.Revoke)
+	mux.HandleFunc("/v1/rate-limits", s.rateLimitStatus)
+	mux.HandleFunc("/v1/tokens/exception", s.mintExceptionToken)
+	mux.HandleFunc("/v1/tokens/exceptions", s.listTokenExceptions)
+	mux.HandleFunc("/v1/tokens/exceptions/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/revoke"):
+			s.revokeTokenException(w, r)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/verify-proof"):
+			s.verifyExceptionProof(w, r)
+		default:
+			writeErr(w, 405, "method_not_allowed", "use POST /revoke or POST /verify-proof")
+		}
+	})
 	mux.HandleFunc("/v1/approvals", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			s.createApproval(w, r)

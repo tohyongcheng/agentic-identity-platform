@@ -50,6 +50,12 @@ type Store interface {
 	Approval(id string) (*Approval, bool)
 	ListApprovals(tenantID string) []*Approval
 
+	// Token exceptions (v0.4b, spec §10): documented short-lived
+	// tokens a CLI/SDK may hold. Values are never stored.
+	PutTokenException(*TokenException) error
+	TokenException(id string) (*TokenException, bool)
+	ListTokenExceptions(tenantID string) []*TokenException
+
 	PutSession(*Session) error
 	Session(id string) (*Session, bool)
 

@@ -40,7 +40,7 @@ func (f *FakeQuerier) log(dst *[]string, query string, args []any) {
 
 func (f *FakeQuerier) tableFor(query string) string {
 	q := strings.ToLower(query)
-	for _, t := range []string{"tenants", "teams", "users", "agents", "grants", "connections", "policies", "audit", "sessions", "leases", "approvals"} {
+	for _, t := range []string{"tenants", "teams", "users", "agents", "grants", "connections", "policies", "audit", "sessions", "leases", "approvals", "token_exceptions"} {
 		if strings.Contains(q, "into "+t+" ") || strings.Contains(q, "from "+t+" ") || strings.Contains(q, "from "+t+"\n") {
 			return t
 		}
