@@ -10,7 +10,6 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 )
 
-
 // failingAttestor refuses one SPIFFE ID.
 type failingAttestor struct{ refuse string }
 
@@ -164,5 +163,6 @@ func TestVerifyAttestedRemoteRefusal(t *testing.T) {
 func TestVerifyAttestedNoAttestorsIsVerify(t *testing.T) {
 	db, tnt, root := seed(t)
 	if _, err := VerifyAttested(db, tnt, root, nil, time.Now(), nil, nil); err != nil {
-		t.Fatalf("no attestors must behave like Verify: %v", err)	}
+		t.Fatalf("no attestors must behave like Verify: %v", err)
+	}
 }
