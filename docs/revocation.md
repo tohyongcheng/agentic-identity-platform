@@ -1,4 +1,4 @@
-# SSF / CAEP real-time revocation — v0.4d
+# SSF / CAEP real-time revocation — v0.4d, v1.2
 
 Revocation in this platform propagates as **signals**, not just as
 database rows (spec §11). When a grant is revoked, a session is
@@ -93,17 +93,87 @@ Every delivery records `received_at - issued_at`:
   is no persistent `jti` replay store yet; a `jti` seen twice in
   the same process is applied twice with the same (no-op) result.
 
+## Provider-side revocation (v1.2)
+
+Revoke is no longer local-only. When the broker revokes a grant
+(and only for grants whose state actually changed in this call —
+not grants revoked long ago), it also revokes that grant's refresh
+token at the upstream provider, through
+`oauthproviders.Provider.Revoke`:
+
+| Provider | Revocation call |
+|---|---|
+| GitHub | `DELETE https://api.github.com/applications/{client_id}/token` (Basic auth, `{"access_token": <refresh>}`); 204/200 = revoked, **404 = already revoked (success)** |
+| Google | `POST https://oauth2.googleapis.com/revoke` (form `token=<refresh>`) |
+| Slack | `POST https://slack.com/api/auth.revoke` (form `token=<refresh>`, requires `{"ok": true}`) |
+
+Rules: best-effort — a provider failure is audited
+(`provider_revoke`, deny, with the provider error) and never
+fails the local revoke, because the local state change already
+happened. A success is audited (`provider_revoke`, allow). A
+grant with no connection, no stored refresh token, no revoker
+configured, or a demo provider is skipped silently — the local
+revoke is what matters. The refresh token is decrypted from the
+vault with the same team fallback as exchange (agent's team,
+then grant user's team, then tenant-level key) and is **never
+logged** — audit details name the provider and the reason only.
+The revokers are wired in `cmd/server` from the same OAuth
+provider map that mints tokens, so a provider with no client
+credentials is never registered and its grants stay local-only.
+
+## IdP CAEP receiver (v1.2)
+
+The other direction: the IdP pushes revocation signals **to**
+this server. `POST /v1/signals/idp/{provider}` accepts one
+RS256-signed SET (RFC 8417) from Entra, Okta or Google
+(`internal/idpcaep`), verified against the IdP's JWKS — never
+against a shared secret, and never trusted on the HTTP caller.
+A provider with no profile configured refuses everything (401).
+
+| IdP | Issuer | JWKS | Events accepted |
+|---|---|---|---|
+| Entra | `https://login.microsoftonline.com/{tenant}/v2.0` | `.../discovery/v2.0/keys` | session-revoked, token-claims-change, credential-change |
+| Okta | `https://{domain}/oauth2` | `https://{domain}/oauth2/v1/keys` | session-revoked, token-claims-change, credential-change |
+| Google | `https://accounts.google.com` | `https://www.googleapis.com/oauth2/v3/certs` | RISC account-disabled, account-purged, account-credential-change-required (plus the CAEP types above) |
+
+Configuration:
+
+| Env | Meaning |
+|---|---|
+| `AIP_CAEP_ENTRA_TENANT` | Entra tenant id — enables the Entra profile. |
+| `AIP_CAEP_OKTA_DOMAIN` | Okta domain — enables the Okta profile. |
+| `AIP_CAEP_GOOGLE_ENABLED=true` | Enables the Google profile (opt-in: Google sends RISC account events, not full CAEP). |
+| `AIP_CAEP_<NAME>_ISSUER` / `_JWKS_URL` / `_AUDIENCE` | Per-profile overrides (`NAME` = `ENTRA`, `OKTA`, `GOOGLE`). Audience is checked only when configured. |
+
+How an event is applied: a `session-revoked` event naming a
+`session_id` revokes that session; every other accepted event
+revokes the user (all grants). The IdP subject is resolved to a
+local user by OIDC subject first, then by email, across tenants.
+An event for a subject the platform does not know is accepted
+(202, `applied: false`, `note` explains why) and audited
+(`signal_received`, deny) — retrying it would not help, so the
+transmitter is not asked to. Verification rejects: unknown
+issuer, missing/unknown kid, bad signature, wrong alg (RS256
+only), expired token, iat more than 5 minutes in the future,
+wrong audience (when configured), or an event type outside the
+profile's allow-list. Latency (`received - issued`) is recorded
+in OTEL like the control-plane receiver, against the same 10s
+target.
+
+Honest limits: Google supports RISC account events, not the full
+CAEP set — a Google session revocation does not arrive as a CAEP
+session event. Entra's CAEP transmitter must be enabled in the
+tenant (Continuous Access Evaluation); Okta's SSF transmitter
+must be configured to push to this endpoint. Neither IdP's
+transmitter is exercised live in this repo — verification is
+against generated RSA keys and a local JWKS server in tests.
+
 ## What is still stubbed
 
 - No retry/backoff queue for failed HTTP deliveries.
 - No persistent `jti` replay store (in-memory idempotency only).
-- No IdP-specific consumer: `AIP_SSF_RECEIVERS` is a generic
-  webhook list; there is no Entra/Okta CAEP receiver profile
-  yet, and no IdP risk-event ingestion (IdP → this server is
-  only via `POST /v1/signals/receive` with the shared secret).
-- Provider-side token revocation on revoke (e.g. GitHub
-  `DELETE /applications/{client_id}/token`) is still a v0.4
-  item, not part of this release.
+- No IdP CAEP receiver profiles beyond Entra/Okta/Google, and no
+  IdP risk-event ingestion beyond the event types above.
 - The revocation cache is per-process: a gateway replica that
   never receives the signal does not see it until it re-reads
   the broker. The broker remains the source of truth for

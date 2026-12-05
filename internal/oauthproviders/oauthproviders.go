@@ -35,8 +35,12 @@ type Provider struct {
 	RedirectURL  string
 	TokenURL     string
 	AuthURL      string
-	Scopes       []string
-	HTTPClient   *http.Client
+	// RevokeURL is the provider's token-revocation endpoint. Empty
+	// means the provider default (GitHub derives it from ClientID);
+	// tests point it at a local httptest server.
+	RevokeURL  string
+	Scopes     []string
+	HTTPClient *http.Client
 }
 
 // Name satisfies the broker.Provider interface.
@@ -170,6 +174,109 @@ func (p *Provider) AuthURLFor(state, codeChallenge string, scopes []string) stri
 		v.Set("prompt", "consent")
 	}
 	return p.AuthURL + "?" + v.Encode()
+}
+
+// Revoke revokes a refresh token at the provider (v1.2, spec §11):
+// after the broker revokes a grant locally, it also tells the
+// provider the token is dead, so a stolen refresh token cannot be
+// used to mint new access tokens. Best-effort by design — the
+// caller audits the outcome and never fails the local revoke on a
+// provider error. The refresh token is never logged.
+//
+// Endpoints (all free, no paid tier):
+//   - GitHub: DELETE /applications/{client_id}/token (Basic auth
+//     client_id:client_secret, body {"access_token": token}).
+//     204/200 = revoked; 404 = already revoked / unknown token.
+//   - Google: POST https://oauth2.googleapis.com/revoke
+//     (form token=<refresh>). 200 = revoked.
+//   - Slack: POST https://slack.com/api/auth.revoke
+//     (form token=<refresh>). JSON {"ok": true} = revoked.
+func (p *Provider) Revoke(refreshToken string) error {
+	if refreshToken == "" {
+		return errors.New("oauth provider " + p.ProviderID + ": no refresh token to revoke")
+	}
+	if p.ClientID == "" || p.ClientSecret == "" {
+		return fmt.Errorf("oauth provider %s not configured: client credentials missing", p.ProviderID)
+	}
+	switch p.ProviderID {
+	case "github":
+		u := p.RevokeURL
+		if u == "" {
+			u = fmt.Sprintf("https://api.github.com/applications/%s/token", p.ClientID)
+		}
+		body, _ := json.Marshal(map[string]string{"access_token": refreshToken})
+		req, err := http.NewRequest(http.MethodDelete, u, strings.NewReader(string(body)))
+		if err != nil {
+			return err
+		}
+		req.SetBasicAuth(p.ClientID, p.ClientSecret)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/vnd.github+json")
+		resp, err := p.httpClient().Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		if resp.StatusCode == http.StatusNotFound {
+			// Already revoked / unknown token: the desired end
+			// state (token unusable) already holds.
+			return nil
+		}
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+			return fmt.Errorf("oauth provider github revoke returned %d", resp.StatusCode)
+		}
+		return nil
+	case "google":
+		u := p.RevokeURL
+		if u == "" {
+			u = "https://oauth2.googleapis.com/revoke"
+		}
+		form := url.Values{}
+		form.Set("token", refreshToken)
+		resp, err := p.httpClient().PostForm(u, form)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("oauth provider google revoke returned %d", resp.StatusCode)
+		}
+		return nil
+	case "slack":
+		u := p.RevokeURL
+		if u == "" {
+			u = "https://slack.com/api/auth.revoke"
+		}
+		form := url.Values{}
+		form.Set("token", refreshToken)
+		resp, err := p.httpClient().PostForm(u, form)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("oauth provider slack revoke returned %d", resp.StatusCode)
+		}
+		var out struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return fmt.Errorf("oauth provider slack: invalid revoke response: %w", err)
+		}
+		if !out.OK {
+			return fmt.Errorf("oauth provider slack revoke failed: %s", out.Error)
+		}
+		return nil
+	default:
+		return fmt.Errorf("oauth provider %s: revocation not supported", p.ProviderID)
+	}
 }
 
 // ExchangeCode exchanges an authorization code for a refresh token.

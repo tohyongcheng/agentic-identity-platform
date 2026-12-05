@@ -21,6 +21,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/idempotency"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/idpcaep"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/oauthproviders"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
@@ -73,6 +74,10 @@ type Server struct {
 	// SSFSecret is the shared HMAC secret for signing/verifying
 	// SSF SETs. Empty means the receiver refuses all signals.
 	SSFSecret []byte
+	// IdPCAEP maps IdP name ("entra" | "okta" | "google") to its
+	// CAEP/RISC SET verifier (v1.2). A provider with no entry
+	// refuses all signals at POST /v1/signals/idp/{provider}.
+	IdPCAEP map[string]*idpcaep.Verifier
 	// Obs is the observability provider (nil = no-op).
 	Obs *observability.Provider
 	// Registry is the tool/agent registry (v0.5b). Nil means no
@@ -80,12 +85,13 @@ type Server struct {
 	Registry *registry.Registry
 	// Idempotency is the Idempotency-Key replay store for the
 	// minting endpoints (v1.0). Nil is lazily replaced by a new
-	// in-memory store; cmd/server wires one explicitly.
-	Idempotency *idempotency.Store
+	// in-memory store; cmd/server wires the Postgres-backed store
+	// when DATABASE_URL is set (v1.2, shared across replicas).
+	Idempotency idempotency.Store
 	idemOnce    sync.Once
 }
 
-func (s *Server) idemStore() *idempotency.Store {
+func (s *Server) idemStore() idempotency.Store {
 	s.idemOnce.Do(func() {
 		if s.Idempotency == nil {
 			s.Idempotency = idempotency.New()
@@ -979,6 +985,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/audit/prune", s.AuditPrune)
 	mux.HandleFunc("/v1/audit/export-now", s.AuditExportNow)
 	mux.HandleFunc("/v1/signals/receive", s.ReceiveSignal)
+	mux.HandleFunc("/v1/signals/idp/", s.ReceiveIdPSignal)
 	mux.HandleFunc("/v1/signals/latency", s.SignalLatency)
 	mux.HandleFunc("/v1/signals", s.ListSignals)
 

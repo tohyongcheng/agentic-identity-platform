@@ -89,6 +89,36 @@ func SecondApproverRequired(policies []*store.Policy, critical bool) bool {
 // daily call cap is already reached. It returns the first exceeded
 // policy's name. Team policies are checked against the team's daily
 // count, tenant policies against the tenant's daily count (v1.0).
+// QuotaCaps returns the effective daily caps for a call: the most
+// restrictive (smallest positive) MaxCallsPerDay among applicable
+// team policies, and among applicable tenant policies. 0 means
+// unlimited for that scope. The broker reserves against both caps
+// atomically (store.QuotaReserve), so a team cap can only narrow
+// the tenant cap, never widen it.
+func QuotaCaps(policies []*store.Policy, tenantID, teamID string) (teamCap, tenantCap int) {
+	for _, p := range policies {
+		if !p.Enabled || p.MaxCallsPerDay <= 0 {
+			continue
+		}
+		if p.TenantID != "" && p.TenantID != tenantID {
+			continue
+		}
+		if p.TeamID != "" {
+			if p.TeamID != teamID {
+				continue
+			}
+			if teamCap == 0 || p.MaxCallsPerDay < teamCap {
+				teamCap = p.MaxCallsPerDay
+			}
+		} else {
+			if tenantCap == 0 || p.MaxCallsPerDay < tenantCap {
+				tenantCap = p.MaxCallsPerDay
+			}
+		}
+	}
+	return teamCap, tenantCap
+}
+
 func CheckQuota(policies []*store.Policy, tenantID, teamID string, teamCalls, tenantCalls int) (string, bool) {
 	for _, p := range policies {
 		if !p.Enabled || p.MaxCallsPerDay <= 0 {

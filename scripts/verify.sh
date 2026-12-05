@@ -147,6 +147,25 @@ else
     log "FAIL  go-vet (see vet.log)"
 fi
 
+# Helm chart (v1.2): lint + render three value combinations
+# (defaults, ingress on, in-process TLS on). Skipped — not failed —
+# when helm is not installed; CI installs it (see .github/workflows/ci.yml).
+if command -v helm >/dev/null 2>&1; then
+    HELM_LOG="$EVIDENCE/helm.log"
+    # NOTE: do not grep the log for "failed" — helm lint prints
+    # "0 chart(s) failed" on success. The exit status is the check.
+    HELM_STATUS=0
+    {
+        helm lint deploy/helm/agentic-identity-platform/ &&
+        helm template aip-test deploy/helm/agentic-identity-platform/ >/dev/null &&
+        helm template aip-test deploy/helm/agentic-identity-platform/ --set ingress.enabled=true --set ingress.host=aip.example.com --set ingress.tls.enabled=true --set ingress.tls.secretName=aip-tls >/dev/null &&
+        helm template aip-test deploy/helm/agentic-identity-platform/ --set tls.enabled=true --set tls.secretName=aip-tls >/dev/null
+    } > "$HELM_LOG" 2>&1 || HELM_STATUS=$?
+    check "helm-lint-template" "[ $HELM_STATUS -eq 0 ] && test -s $HELM_LOG"
+else
+    log "SKIP  helm-lint-template (helm not installed; CI installs it)"
+fi
+
 if [ "${VERIFY_SKIP_TESTS:-0}" = "1" ]; then
     log "SKIP  go-test (VERIFY_SKIP_TESTS=1 — harness iteration only)"
 else
@@ -191,8 +210,13 @@ UPSTREAM_PID=$!
 sleep 1
 check "upstream-starts" "kill -0 $UPSTREAM_PID 2>/dev/null && curl -s -o /dev/null -w '%{http_code}' $UPSTREAM/ | grep -q 200"
 
+# Hermetic store: the server uses the fresh file DB under the temp
+# data dir. An ambient DATABASE_URL would point it at a shared
+# Postgres that live unit tests may have seeded with other tenants
+# — seed() then skips creating the demo users and dev-login 404s.
+# Opt back into Postgres with VERIFY_DATABASE_URL.
 AIP_DEV_LOGIN=true AIP_SCIM_TOKEN="$SCIM_TOKEN" AIP_SCIM_TENANT_ID=tnt_demo \
-    AIP_OTEL_STDOUT=true \
+    AIP_OTEL_STDOUT=true DATABASE_URL="${VERIFY_DATABASE_URL:-}" \
     "$BIN" --mode=local --addr "127.0.0.1:$PORT" --data-dir "$DATA_DIR" \
     > "$EVIDENCE/server.log" 2>&1 &
 SERVER_PID=$!

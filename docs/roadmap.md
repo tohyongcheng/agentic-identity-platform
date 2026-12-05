@@ -207,9 +207,10 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
 - HA fail-closed: Postgres advisory lock per tenant for audit-chain
   appends (live-tested: two stores, 20 concurrent appends, all
   landed); Helm PDB, liveness/readiness probes, resource limits,
-  anti-affinity, rolling update. See `docs/ha.md`. Known gap:
-  idempotency store and quota counters are per-replica; a shared
-  store/counter is v1.1. No live multi-replica K8s test yet (no
+  anti-affinity, rolling update. See `docs/ha.md`. Known gap
+  (closed in v1.2 for the Postgres deployment): idempotency store
+  and quota counters are per-replica without Postgres; with
+  Postgres both are shared. No live multi-replica K8s test yet (no
   cluster in the dev VM).
 - In-process TLS (`AIP_TLS_CERT` / `AIP_TLS_KEY`, min TLS 1.2,
   half-config is a startup fatal); behind-a-proxy mode remains the
@@ -226,11 +227,25 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   landed earlier as v0.4d / v0.4c; Secure Enclave / TPM-backed
   local keys are still open.
 
+## v1.2 — done 2026-12-05
+
+- Postgres quota reserve: short transaction under a per-tenant
+  advisory lock, exact ceilings across replicas (a
+  single-statement CTE cannot atomically gate two counters —
+  verified live). See `docs/ha.md`.
+- Provider-side token revocation on revoke (GitHub / Google /
+  Slack), best-effort and audited. See `docs/revocation.md`.
+- IdP CAEP receiver profiles: `POST /v1/signals/idp/{provider}`
+  accepts RS256 SETs from Entra / Okta / Google, verified
+  against the IdP JWKS. See `docs/revocation.md`.
+- Postgres-backed idempotency store (`idempotency_keys`, capped
+  at 10,000 rows), so exchange/mint retries replay on any
+  replica. See `docs/ha.md`.
+- `helm template` / `helm lint` in CI (defaults, ingress,
+  in-process TLS) and in `scripts/verify.sh`.
+
 ## v1.1 (next)
 
-- Shared idempotency store + shared quota counter (Postgres/Redis)
-  so multi-replica ceilings are exact, not replicas × cap.
 - Live multi-replica Kubernetes test (kill one pod, verify chain).
 - SLSA provenance generator + cosign image signing.
-- `helm template` / `helm lint` in CI.
-- Provider-side token revocation on revoke; full Cedar engine option.
+- Full Cedar engine option.

@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -32,6 +33,49 @@ func TestTeamDailyQuotaEnforcedByBroker(t *testing.T) {
 	// Team-b has no cap: its exchange still works.
 	if _, err := b.Exchange(ExchangeRequest{AgentID: "agt-b", SessionID: "ses-b", GrantID: "grt-b", Audience: "api.github.com", Tool: "http.fetch"}); err != nil {
 		t.Fatalf("team-b exchange denied by team-a's quota: %v", err)
+	}
+}
+
+// TestQuotaReserveRaceAtCap: 20 exchanges racing at a team cap of 1
+// (v1.2 atomic reserve) — exactly one succeeds. Each goroutine uses
+// its own session so the test measures the quota gate, not session
+// bookkeeping.
+func TestQuotaReserveRaceAtCap(t *testing.T) {
+	b, db, _ := fixture(t)
+	db.Agents["agt"].TeamID = "team-a"
+	db.Policies["pol-team"] = &store.Policy{ID: "pol-team", TenantID: "tnt", TeamID: "team-a", Name: "team-a",
+		AllowedTools: []string{"http.fetch"}, AllowedHosts: []string{"api.github.com"}, MaxCallsPerDay: 1, Enabled: true}
+	const racers = 20
+	// Create all sessions up front: the goroutines must not write
+	// to the shared session map concurrently (that would be a test
+	// race, not a quota race).
+	sessions := make([]string, racers)
+	for i := 0; i < racers; i++ {
+		sesID := "ses-race-" + string(rune('a'+i))
+		db.Sessions[sesID] = &store.Session{ID: sesID, AgentID: "agt", TenantID: "tnt", ExpiresAt: time.Now().Add(time.Hour)}
+		sessions[i] = sesID
+	}
+	var wg sync.WaitGroup
+	okCount := 0
+	var mu sync.Mutex
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			_, err := b.Exchange(ExchangeRequest{AgentID: "agt", SessionID: sessions[n], GrantID: "grt", Audience: "api.github.com", Tool: "http.fetch"})
+			if err == nil {
+				mu.Lock()
+				okCount++
+				mu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+	if okCount != 1 {
+		t.Fatalf("want exactly 1 successful exchange at cap 1, got %d", okCount)
+	}
+	if team, tenant := db.QuotaCounts("tnt", "team-a"); team != 1 || tenant != 1 {
+		t.Fatalf("counts after race: team=%d tenant=%d, want 1/1", team, tenant)
 	}
 }
 

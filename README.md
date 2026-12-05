@@ -1,6 +1,6 @@
 # Agentic Identity Platform
 
-> **v1.0.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
+> **v1.2.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
 
 Apache 2.0 · Go (stdlib only) · No Kubernetes required · Runs on a laptop or in BYOC.
 
@@ -60,7 +60,7 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 
 ## What works in v0.1
 
-- **API** — versioned REST, OpenAPI 3.1 (`openapi.yaml`, 41 paths): `POST /v1/exchange` (RFC 8693-style), `POST /v1/mint`, `POST /v1/revoke`, tenants, teams, grants, connections, policies, agents, audit, sessions, revocations, permission-sets, tools. **v1.0 adds** Idempotency-Key replay on exchange/mint, cursor pagination on all list endpoints, and per-team policy (`team_id`, `max_calls_per_day`). See `docs/api.md`.
+- **API** — versioned REST, OpenAPI 3.1 (`openapi.yaml`, 63 paths): `POST /v1/exchange` (RFC 8693-style), `POST /v1/mint`, `POST /v1/revoke`, tenants, teams, grants, connections, policies, agents, audit, sessions, revocations, permission-sets, tools. **v1.2 adds** Postgres-backed quota reserve (exact ceilings across replicas), provider-side token revocation on revoke, IdP CAEP receivers (Entra/Okta/Google), a Postgres-backed idempotency store, and `helm template`/`helm lint` in CI. See `docs/api.md`, `docs/ha.md`, `docs/revocation.md`.
 - **Multi-tenancy with teams** — tenants, team workspaces, RBAC roles: Tenant Admin, SecOps, Team Admin, Agent Owner, User, Auditor.
 - **IdP integration** — generic OIDC (Entra / Okta / Google as configurable providers) with discovery, PKCE and RS256 ID-token verification; local dev login for testing. **SCIM 2.0 is implemented in v0.3** — `/scim/v2/Users` + `/scim/v2/Groups`, bearer-token auth, deprovision cascades revocation; see `docs/idp.md`.
 - **Credential broker** — refresh tokens envelope-encrypted (AES-256-GCM, per-tenant DEK, local KMS key), mint short-lived (5 min) access tokens, **never returns a refresh token**. Demo provider mints clearly-labelled `demo_at_…` tokens; real providers (GitHub/Google/Slack) are connected in v0.3 — see `docs/oauth-providers.md`.

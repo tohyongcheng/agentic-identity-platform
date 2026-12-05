@@ -52,6 +52,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/idempotency"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/idpcaep"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/localkeychain"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/oauthproviders"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
@@ -200,12 +201,17 @@ func main() {
 	// mode, durable); otherwise the in-memory + JSON file DB
 	// (default, local/laptop mode). Both implement store.Store.
 	var db store.Store
+	// idemStore is the Idempotency-Key replay store. Postgres
+	// (v1.2) shares it across replicas, so a client retry replays
+	// on any replica; the in-memory store is used otherwise.
+	var idemStore idempotency.Store
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
 		pg, err := store.OpenPostgres(context.Background(), dsn)
 		if err != nil {
 			log.Fatalf("postgres store: %v", err)
 		}
 		db = pg
+		idemStore = idempotency.NewPostgresStore(pg.Querier())
 		log.Printf("store: postgres (DATABASE_URL set)")
 	} else {
 		fileDB := store.New(filepath.Join(*dataDir, "state.json"))
@@ -252,9 +258,18 @@ func main() {
 		oauthProviders["slack"] = p
 		log.Printf("oauth provider configured: slack")
 	}
+	// Provider-side revocation (v1.2): the same OAuth providers
+	// that mint tokens also revoke refresh tokens upstream when a
+	// grant is revoked. A provider with no client credentials is
+	// never registered, so its grants stay local-only.
+	revokers := map[string]broker.TokenRevoker{}
+	for name, p := range oauthProviders {
+		revokers[name] = p
+	}
 	br := &broker.Broker{
 		DB: db, Vault: vlt, Obs: obs,
 		Providers: brokerProviders,
+		Revokers:  revokers,
 		Policies: func(tenantID string) []*store.Policy {
 			return db.ListPolicies(tenantID)
 		},
@@ -410,6 +425,33 @@ func main() {
 	}
 	br.Signals = sigHub
 
+	// IdP CAEP receiver profiles (v1.2): Entra, Okta and Google act
+	// as SSF transmitters and push signed SETs to
+	// POST /v1/signals/idp/{provider}. A provider with no profile
+	// configured refuses all signals. Per-provider overrides:
+	// AIP_CAEP_<NAME>_ISSUER / _JWKS_URL / _AUDIENCE (NAME =
+	// ENTRA, OKTA, GOOGLE). See docs/revocation.md.
+	idpVerifiers := map[string]*idpcaep.Verifier{}
+	for _, prof := range idpcaep.DefaultProfiles(os.Getenv("AIP_CAEP_ENTRA_TENANT"), os.Getenv("AIP_CAEP_OKTA_DOMAIN")) {
+		upper := strings.ToUpper(prof.Name)
+		if v := os.Getenv("AIP_CAEP_" + upper + "_ISSUER"); v != "" {
+			prof.Issuer = v
+		}
+		if v := os.Getenv("AIP_CAEP_" + upper + "_JWKS_URL"); v != "" {
+			prof.JWKSURL = v
+		}
+		if v := os.Getenv("AIP_CAEP_" + upper + "_AUDIENCE"); v != "" {
+			prof.Audience = v
+		}
+		// Google is opt-in (RISC, not full CAEP); Entra/Okta are
+		// on whenever their tenant/domain is configured.
+		if prof.Name == "google" && os.Getenv("AIP_CAEP_GOOGLE_ENABLED") != "true" {
+			continue
+		}
+		idpVerifiers[prof.Name] = idpcaep.NewVerifier(prof)
+		log.Printf("idp caep: %s issuer %s", prof.Name, prof.Issuer)
+	}
+
 	// SVID rotation watcher (v0.4d): when attesting via SPIRE, watch
 	// the agent's X.509 context stream in the background and log
 	// rotations, so a long-lived session survives SVID rotation.
@@ -513,10 +555,11 @@ func main() {
 		KeychainStatus:  keychainStatus,
 		Secrets:         secretRegistry,
 		Signals:         sigHub,
+		IdPCAEP:         idpVerifiers,
 		SSFSecret:       ssfSecret,
 		Registry:        toolRegistry,
 		Obs:             obs,
-		Idempotency:     idempotency.New(),
+		Idempotency:     idemStore,
 	}
 
 	mux := http.NewServeMux()

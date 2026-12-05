@@ -1,9 +1,10 @@
-# API completeness (v1.0)
+# API completeness (v1.2)
 
-Full spec: `openapi.yaml` (OpenAPI 3.1, 41 paths). CI validates that
+Full spec: `openapi.yaml` (OpenAPI 3.1, 63 paths). CI validates that
 it parses and that it has at least 40 paths — the spec is
 hand-maintained, so the check catches drift into invalid YAML
-(two pre-existing YAML errors were fixed in v1.0).
+(two pre-existing YAML errors were fixed in v1.0). v1.2 adds
+`POST /v1/signals/idp/{provider}` (IdP CAEP receiver).
 
 ## Cursor pagination
 
@@ -29,9 +30,11 @@ or lease. Only 200s are stored; step-up 202s and errors are never
 replayed. Keys live 24h; the store caps at 10,000 entries (oldest
 evicted first).
 
-**Limit, stated plainly:** the store is in-process memory, so a
-retry that lands on a *different* replica mints again. A shared
-(Postgres/Redis) store is a v1.1 item (see `docs/ha.md`).
+**Multi-replica:** when `DATABASE_URL` is set, the store is the
+Postgres-backed `idempotency_keys` table (v1.2), so a retry
+replays on any replica. Without Postgres the store is in-process
+memory and a retry that lands on a *different* replica mints
+again. See `docs/ha.md`.
 
 ## New resources (v1.0)
 
@@ -57,10 +60,25 @@ retry that lands on a *different* replica mints again. A shared
   stepped-up calls never consume quota. A resumed (approved)
   step-up call is still quota-checked — an approval is not a quota
   exemption.
-- Quota counters are in-process (see `docs/ha.md` for the
-  per-replica ceiling) and reset at UTC midnight; a restart resets
-  the day's counts (fail-open on quota only — every other decision
-  still fails closed).
+  per-replica ceiling) and reset at UTC midnight. With Postgres
+  the reserve is a short transaction under a per-tenant advisory
+  lock, so the ceiling is exact across replicas (v1.2, see
+  `docs/ha.md`); without Postgres the counters are in-process and
+  a restart resets the day's counts (fail-open on quota only —
+  every other decision still fails closed).
+
+## IdP CAEP receiver (v1.2)
+
+`POST /v1/signals/idp/{provider}` — accepts a signed Security
+Event Token pushed by an identity provider acting as an SSF
+transmitter (Entra, Okta, Google). The SET is RS256-signed by the
+IdP and verified against its JWKS; no session auth is needed
+because the SET is the auth. A verified event revokes through the
+broker (session-revoked with a session id revokes that session;
+other events revoke the user); an unknown subject is accepted
+(202) but not applied. A provider with no profile configured
+refuses all signals (401). See `docs/revocation.md` for the
+per-IdP setup.
 
 ## CLI
 

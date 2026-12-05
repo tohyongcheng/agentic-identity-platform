@@ -5,9 +5,10 @@
 // drop must never create a second live credential.
 //
 // Scope and limits, stated honestly:
-//   - The store is in-process memory. A multi-replica deployment
-//     replays only on the replica that minted; a shared (Postgres /
-//     Redis) store is a v1.1 item (see docs/ha.md).
+//   - The in-memory store (MemoryStore) is in-process. A
+//     multi-replica deployment must use the Postgres-backed store
+//     (PostgresStore, v1.2) so a retry replays on any replica;
+//     see docs/ha.md.
 //   - Only successful (200) responses are stored. Step-up 202s and
 //     errors are never replayed: a 202 means "get approval, then
 //     retry with approval_id", and replaying it would swallow the
@@ -33,15 +34,27 @@ type entry struct {
 	storedAt time.Time
 }
 
-// Store is a thread-safe idempotency-key store.
-type Store struct {
+// Store is the idempotency-key store interface. MemoryStore is the
+// in-process implementation; PostgresStore (postgres.go) is the
+// shared implementation for multi-replica deployments.
+type Store interface {
+	// Get returns the stored response for key, if still within TTL.
+	Get(key string) (status int, body []byte, ok bool)
+	// Put stores a successful response for key.
+	Put(key string, status int, body []byte)
+}
+
+// MemoryStore is a thread-safe in-process idempotency-key store.
+type MemoryStore struct {
 	mu      sync.Mutex
 	entries map[string]*entry
 	order   []string // insertion order, for eviction
 }
 
-// New returns an empty Store.
-func New() *Store { return &Store{entries: map[string]*entry{}} }
+var _ Store = (*MemoryStore)(nil)
+
+// New returns an empty MemoryStore.
+func New() *MemoryStore { return &MemoryStore{entries: map[string]*entry{}} }
 
 // Key scopes a client key to one endpoint and tenant. The tenant is
 // part of the key so a key from tenant A can never replay tenant B's
@@ -51,7 +64,7 @@ func Key(endpoint, tenantID, clientKey string) string {
 }
 
 // Get returns the stored response for key, if it is still within TTL.
-func (s *Store) Get(key string) (status int, body []byte, ok bool) {
+func (s *MemoryStore) Get(key string) (status int, body []byte, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, found := s.entries[key]
@@ -68,7 +81,7 @@ func (s *Store) Get(key string) (status int, body []byte, ok bool) {
 }
 
 // Put stores a successful response for key.
-func (s *Store) Put(key string, status int, body []byte) {
+func (s *MemoryStore) Put(key string, status int, body []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.entries[key]; !exists {
@@ -85,7 +98,7 @@ func (s *Store) Put(key string, status int, body []byte) {
 }
 
 // Len returns the number of stored entries (for tests / observability).
-func (s *Store) Len() int {
+func (s *MemoryStore) Len() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.entries)

@@ -66,12 +66,11 @@ exchange, even with a live grant.
 
 ## What is NOT done yet
 
-- No live API calls are made to the providers except the token
-  endpoints (refresh-token grant and authorization-code grant).
-  Token revocation at the provider (e.g. GitHub's
-  `DELETE /applications/{client_id}/token`) is not called on
-  revoke — the platform revokes the grant/connection locally.
-  That is a v0.4 item.
+  call made to the provider's revocation endpoint on revoke
+  (v1.2, best-effort, audited — see `docs/revocation.md`):
+  GitHub `DELETE /applications/{client_id}/token`, Google
+  `POST /oauth2.googleapis.com/revoke`, Slack
+  `POST /slack.com/api/auth.revoke`.
 - Provider token scopes are the defaults above; per-grant scope
   narrowing beyond the grant's permission set is a v0.4 item.
 - No paid tiers are involved: GitHub/Google/Slack OAuth are free

@@ -306,6 +306,12 @@ type DB struct {
 	// auditExporter, when set, receives every chained event for
 	// SIEM export. Set via SetAuditExporter; never persisted.
 	auditExporter AuditExporter `json:"-"`
+	// Daily call quotas (v1.2): today's counts, reset at UTC
+	// midnight. Never persisted — a restart resets the day's
+	// counts (fail-open on quota only).
+	quotaDay    string         `json:"-"`
+	quotaTeam   map[string]int `json:"-"`
+	quotaTenant map[string]int `json:"-"`
 }
 
 type Lease struct {

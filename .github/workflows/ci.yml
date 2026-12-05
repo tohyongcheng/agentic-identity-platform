@@ -17,10 +17,15 @@ jobs:
       # OpenAPI (v1.0): the spec is hand-maintained, so CI must catch
       # it drifting into invalid YAML. PyYAML ships on ubuntu runners.
       - run: python3 -c "import yaml; d = yaml.safe_load(open('openapi.yaml')); assert 'paths' in d and len(d['paths']) >= 40, 'openapi.yaml: too few paths'; print(f\"openapi.yaml valid: {len(d['paths'])} paths, version {d['info']['version']}\")"
-      # Helm values are plain YAML; templates are Go templates, so
-      # only values/Chart are YAML-checked here. `helm template` is
-      # not run (no helm on the runner image) — see docs/ha.md.
-      - run: python3 -c "import yaml; yaml.safe_load(open('deploy/helm/agentic-identity-platform/values.yaml')); yaml.safe_load(open('deploy/helm/agentic-identity-platform/Chart.yaml')); print('helm values/chart valid')"
+      # Helm chart (v1.2): lint + render three value combinations
+      # (defaults, ingress on, in-process TLS on). Installed from the
+      # official release — free, Apache-2.0.
+      - uses: azure/setup-helm@v4
+        with: {version: "v3.18.0"}
+      - run: helm lint deploy/helm/agentic-identity-platform/
+      - run: helm template aip-test deploy/helm/agentic-identity-platform/ | grep -q "kind: Deployment"
+      - run: helm template aip-test deploy/helm/agentic-identity-platform/ --set ingress.enabled=true --set ingress.host=aip.example.com --set ingress.tls.enabled=true --set ingress.tls.secretName=aip-tls | grep -q "kind: Ingress"
+      - run: helm template aip-test deploy/helm/agentic-identity-platform/ --set tls.enabled=true --set tls.secretName=aip-tls | grep -q "tls.crt"
       # SBOM (best-effort in CI; see docs/security.md for the release process)
       - uses: anchore/sbom-action@v0
         with: {path: ., format: spdx-json, output-file: sbom.spdx.json}
