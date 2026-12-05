@@ -1,0 +1,868 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agentic Identity Security Architecture — Modular, Open Source, Enterprise-Ready</title>
+<style>
+@page{size:A4;margin:0}
+*{box-sizing:border-box;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+body{margin:0;font-family:'Liberation Sans','Noto Sans',sans-serif;color:#182233;font-size:10pt;line-height:1.48}
+.page{min-height:297mm;padding:14mm 17mm 13mm 17mm;position:relative}
+.page+.page{page-break-before:always}
+h1{font-size:32pt;line-height:1.05;margin:0 0 10pt;color:#0f2040}
+h2{font-size:17pt;line-height:1.2;margin:0 0 8pt;color:#0f2040;border-bottom:2.5pt solid #0e7c7b;padding-bottom:6pt}
+h3{font-size:11.5pt;margin:14pt 0 4pt;color:#0f2040}
+h4{font-size:10.5pt;margin:10pt 0 3pt;color:#0e7c7b}
+p{margin:0 0 7pt} ul,ol{margin:4pt 0 8pt 14pt;padding:0} li{margin-bottom:3pt}
+table{width:100%;border-collapse:collapse;font-size:8.7pt;line-height:1.4;margin:8pt 0 12pt}
+th{background:#0f2040;color:#fff;text-align:left;padding:5pt 6pt;font-weight:700}
+td{padding:4.5pt 6pt;border-bottom:0.6pt solid #d9dee6;vertical-align:top}
+tr:nth-child(even) td{background:#f3f6f8}
+.small{font-size:8.5pt;color:#5a6577}.kicker{font-size:8.5pt;letter-spacing:1.6pt;text-transform:uppercase;color:#0e7c7b;font-weight:700}
+.callout{background:#eef6f6;border-left:3.5pt solid #0e7c7b;padding:9pt 11pt;margin:10pt 0}
+.warn{background:#fdf2ec;border-left:3.5pt solid #c75b2a;padding:9pt 11pt;margin:10pt 0}
+.dark{background:#0f2040;color:#fff;padding:14pt 16pt;margin:12pt 0}
+.dark h3{color:#fff}.dark p{color:#d6dde8}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10pt}.grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:9pt}
+.card{border:0.7pt solid #d9dee6;padding:9pt 10pt;background:#fff}
+.card b{color:#0f2040}
+.footer{position:absolute;bottom:8mm;left:17mm;right:17mm;display:flex;justify-content:space-between;font-size:8.2pt;color:#66707e;border-top:0.6pt solid #e2e6ec;padding-top:5pt}
+.tag{display:inline-block;background:#e8eef3;color:#0f2040;padding:2pt 6pt;font-size:8pt;font-weight:700;margin:0 3pt 3pt 0}
+code{font-family:'Liberation Sans',sans-serif;background:#eef1f4;padding:1pt 4pt;font-size:8.5pt;color:#0f2040}
+pre{background:#0f2040;color:#e6ecf3;padding:10pt 12pt;font-size:8.2pt;line-height:1.45;white-space:pre-wrap;margin:8pt 0}
+.diagram{border:0.8pt solid #cfd7e0;padding:10pt;margin:10pt 0;background:#f8fafb}
+.layer{display:flex;gap:8pt;align-items:stretch;margin-bottom:6pt}
+.layer-num{width:28pt;flex:0 0 28pt;background:#0e7c7b;color:#fff;font-weight:700;display:flex;align-items:center;justify-content:center;font-size:12pt}
+.layer-body{flex:1;border:0.7pt solid #d9dee6;background:#fff;padding:7pt 9pt}
+.layer-body b{color:#0f2040}
+.cover-meta{margin-top:18pt;border-top:0.8pt solid #d9dee6;padding-top:10pt;display:grid;grid-template-columns:1fr 1fr 1fr;gap:10pt;font-size:8.7pt}
+.toc li{margin-bottom:5pt}
+</style></head><body>
+
+<div class="page">
+<p class="kicker">Architecture Specification &nbsp;|&nbsp; Version 1.3 &nbsp;|&nbsp; December 2026</p>
+<h1>Agentic Identity<br>Security<br>Architecture</h1>
+<p style="font-size:13pt;color:#3d4c63;max-width:88%">The ideal, enterprise-ready architecture for securing AI agents that act on behalf of people — across any sandbox provider.</p>
+<div class="dark"><h3>The test for every decision in this document</h3><p>If you cannot say which principal made a tool call, you cannot authorise it, audit it, or revoke it. Every layer below exists to make that sentence answerable — for every call, in real time.</p></div>
+<p>This specification defines a provider-agnostic stack in seven layers: workload identity, human delegation, a credential vault and broker, policy and gateway enforcement, a pluggable sandbox runtime, audit and revocation, and an enterprise control plane. The identity, credential and policy layers are identical whether the agent runs locally, in Omnigent on Northflank BYOC, or on E2B, Daytona, Modal, Vercel Sandbox, Cloudflare Sandbox or Microsandbox. Only a thin runtime adapter changes.</p>
+<p><b>Modular and open.</b> This is not an all-or-nothing platform. Each layer is independently adoptable behind a published contract, so a team can keep a proxy, vault, identity provider or sandbox it already trusts — for example Northflank's egress proxy on BYOC — and add providers later without redesign. The reference implementation is specified as an Apache 2.0 open source project (Sections 18-20) with public governance, signed releases and a conformance suite, so an enterprise can evaluate, self-host and exit without vendor lock-in.</p>
+<p>It is written for platform and security teams building or buying an agent platform, for enterprise reviewers assessing one, and for implementers integrating it with an existing sandbox estate.</p>
+<div class="cover-meta">
+<div><b>Status</b><br>Reference architecture<br>For implementation planning</div>
+<div><b>Scope</b><br>Agent identity, delegation,<br>credentials, policy, runtime</div>
+<div><b>Applies to</b><br>Omnigent / Northflank BYOC<br>+ 7 other runtimes (Section 9)</div>
+</div>
+<div style="margin-top:16pt"><span class="tag">SPIFFE / SPIRE</span><span class="tag">OAuth 2.1 + RFC 8693 / 8707</span><span class="tag">WIMSE / AIMS</span><span class="tag">MCP</span><span class="tag">OPA / Cedar</span><span class="tag">SSF / CAEP</span></div>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>1</span></div>
+</div>
+<div class="page">
+<h2>Contents and how to read this document</h2>
+<ol class="toc">
+<li><b>Executive summary</b> — the architecture in one page</li>
+<li><b>Principles and non-goals</b> — the rules that constrain every choice</li>
+<li><b>Threat model and trust boundaries</b> — what we defend against, and what we do not claim</li>
+<li><b>Layered reference architecture</b> — the seven layers and how a call flows through them</li>
+<li><b>Identity model</b> — workload identity, attestation, and proof of possession</li>
+<li><b>Delegation and OAuth flows</b> — acting on behalf of a person, with token lifetimes</li>
+<li><b>Policy model and approval workflows</b> — per-call decisions and human approval</li>
+<li><b>Credential vault and broker</b> — where secrets live, and the interfaces they expose</li>
+<li><b>Secrets integration (Section 8A)</b> — one SecretProvider interface, free open source backends only, broker-only reads</li>
+<li><b>Pluggable sandbox runtime adapter</b> — one contract, eight runtimes</li>
+<li><b>Gateway and integration details</b> — placeholders, injection, refresh, and the Omnigent pattern</li>
+<li><b>Audit, revocation and observability</b> — proving what happened and ending incidents fast</li>
+<li><b>Enterprise control plane</b> — tenancy, high availability, keys, and governance</li>
+<li><b>Standards mapping</b> — where each requirement comes from</li>
+<li><b>Component selection: build vs buy</b> — a concrete reference stack</li>
+<li><b>Phased rollout</b> — from local proof to enterprise fleet</li>
+<li><b>Risks and open decisions</b></li>
+<li><b>Acceptance criteria</b> — how you know an implementation meets this spec</li>
+<li><b>Reference implementation status (Section 25)</b> — built at v1.0, and what is still stubbed</li>
+<li><b>Open source project</b> — licence, governance, RFC/ADR process and release engineering</li>
+<li><b>Enterprise adoption</b> — evaluation, deployment and support without lock-in</li>
+<li><b>Implementation requirements</b> — self-hosted deployment, API and UI, IdP, and team multi-tenancy the build must deliver</li>
+</ol>
+<h3>Conventions</h3>
+<p><b>MUST / MUST NOT</b> are requirements for conformance. <b>SHOULD</b> is a strong recommendation that needs a documented reason to depart from. <b>MAY</b> is optional. “Agent” means the AI workload and its tool-calling loop. “Session” means one bounded run of an agent for one task. “Gateway” means the single policy enforcement point through which all tool, MCP, A2A and egress traffic passes.</p>
+<div class="callout"><b>Provider-agnostic by construction.</b> Sections 5–8 and 10–12 do not depend on any sandbox vendor. Section 9 is the only place vendor differences appear, and it confines them to an adapter. If a design requires changing the identity or policy model to add a runtime, it does not conform to this spec. <b>New in v1.1:</b> Section 4A defines modular adoption and substitution, and Sections 18-20 define the open source project and enterprise adoption path. <b>New in v1.2:</b> Section 8A defines the ideal secrets integration — and requires that every security control it depends on is available in a free, open source release, with no enterprise or paid tier in the core path. <b>New in v1.3:</b> Section 4A corrected (v1.2 contradiction with Section 14 / P10 resolved in favour of Section 14 / P10); Section 25 records implementation status at v1.0.</div>
+</div>
+<div class="page">
+<h2>1 &nbsp; Executive summary</h2>
+<p>No single product solves agentic identity security. A sandbox contains an agent but does not stop it exfiltrating a token it was legitimately given. A vault stores secrets safely but does not decide whether a particular call should happen. An OAuth flow proves delegation but says nothing about the workload making the call. The failures happen in the gaps between those products.</p>
+<p>This architecture closes the gaps by separating five questions that are usually conflated, and answering each in its own layer:</p>
+<ol>
+<li><b>Who is this agent?</b> — a workload identity, attested and cryptographic, per agent and per session (Layer 1).</li>
+<li><b>On whose behalf, for what?</b> — a human delegation grant, named, scoped, time-limited and revocable (Layer 2).</li>
+<li><b>Where do secrets live?</b> — in a broker and vault outside the sandbox, minted short-lived to the gateway only (Layer 3).</li>
+<li><b>Can this call happen, right now?</b> — a policy decision per call, with session history and human approval for high-impact actions (Layer 4).</li>
+<li><b>Where does it run?</b> — an isolated runtime behind the gateway, interchangeable via an adapter (Layer 5).</li>
+</ol>
+<p><b>Use it in parts.</b> You do not need to adopt all seven layers at once, or replace tools you already trust. Each layer meets the next at one contract (Section 4A). Keep your egress proxy, your vault, or your IdP, and adopt the broker, the policy check or the runtime adapter first — the guarantees that depend on the parts you adopt still hold, and the document states plainly which guarantees you do <i>not</i> get until the missing part is added.</p><p>Layers 6 and 7 make the first five operable in an enterprise: signed audit and real-time revocation, and a multi-tenant control plane whose data planes run inside the customer’s own boundary.</p>
+<p>The practical consequence is quantitative as well as qualitative. A shared long-lived API key gives a compromised agent unlimited, unattributable access until someone notices and rotates it. A task-scoped, audience-bound, sender-constrained token that the agent never actually holds reduces that exposure by roughly five orders of magnitude — and gateway mediation constrains what even a fully hijacked agent can do with the access that remains, because every call is still checked.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>2</span></div>
+</div>
+
+<div class="page">
+<h2>2 &nbsp; Principles and non-goals</h2>
+<h3>Principles</h3>
+<p><b>P1. An agent is a workload, not a user.</b> It gets its own identity, distinct from the human it acts for. Never reuse a human’s session, cookie or personal access token as the agent’s identity.</p>
+<p><b>P2. Separate the authorising subject from the executing actor.</b> Every token and audit record carries both: <code>sub</code> is the person who owns the data, <code>act</code> is the agent doing the work. This is the confused-deputy fix.</p>
+<p><b>P3. The agent never holds a long-lived secret.</b> It holds a placeholder. Real credentials are injected by the gateway on the way out and redacted on the way back. Refresh tokens never leave the broker.</p>
+<p><b>P4. Fail closed, decide per call.</b> Default is deny. Authorisation is evaluated for each tool call with its actual arguments, not granted once per session.</p>
+<p><b>P5. Short-lived, scoped-down, audience-bound.</b> Tokens live minutes, carry the minimum scopes for the task, and are valid only for the named downstream service.</p>
+<p><b>P6. Least privilege compounds downwards.</b> A sub-agent’s grant is the intersection of its parent’s grant and its own capability — never broader. Delegation depth is limited and fully logged.</p>
+<p><b>P7. Reuse standards, do not invent protocols.</b> SPIFFE for workload identity, OAuth 2.1 for delegation, WIMSE for proof of possession, OpenID Shared Signals for revocation. Novelty belongs in policy and product, not in token formats.</p>
+<p><b>P8. Everything is auditable and revocable in real time.</b> If a decision cannot be reconstructed from the audit log, or a grant cannot be killed within seconds, the design is incomplete.</p>
+<p><b>P9. Runtime is replaceable.</b> Identity, credential and policy behaviour MUST NOT change when the sandbox provider changes.</p>
+<p><b>P10. No paywalled security controls.</b> Audit, rotation, dynamic secrets, revocation, RBAC and high availability MUST be available in the free open source release an implementation actually runs. If a control the architecture depends on sits behind an enterprise or paid tier, that component is non-conforming as a core dependency (Section 8A).</p>
+<h3>Non-goals</h3>
+<ul>
+<li>Prompt hardening as a security control. It reduces error rates; it is not a boundary, and this architecture assumes the prompt will eventually be manipulated.</li>
+<li>A new OAuth server, token format or secrets store built from scratch (see Section 14: buy or adopt these).</li>
+<li>Protecting against a compromised control plane or a malicious platform administrator with KMS access. Those are addressed by organisational controls, separation of duties and HSM-backed keys, noted in Section 12.</li>
+<li>Data loss prevention on the content of legitimate responses. The gateway redacts credentials; classifying business data in responses is a separate DLP programme.</li>
+<li>Guaranteeing agent correctness. This architecture bounds what an agent <i>can</i> do; it does not make its decisions right.</li>
+</ul>
+<div class="callout"><b>Design rule that follows from P3 and P4:</b> if a proposed integration requires handing a real token to a CLI or tool inside the sandbox, treat it as an exception — mint it for 5–15 minutes, scope it down at mint time, bind it to the agent’s key where the provider supports it (DPoP), log the mint, and revoke on session end. Document every exception in the agent registry.</div>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>3</span></div>
+</div>
+<div class="page">
+<h2>3 &nbsp; Threat model and trust boundaries</h2>
+<table>
+<tr><th style="width:26%">Threat</th><th style="width:38%">How it works</th><th>Primary control</th></tr>
+<tr><td><b>Prompt injection</b></td><td>Content the agent reads (a page, email, file, tool result) instructs it to exfiltrate data or call a tool the user never asked for.</td><td>Per-call policy with arguments + session history (L4); gateway-only egress; human approval for high-impact actions.</td></tr>
+<tr><td><b>Token / secret exfiltration</b></td><td>Agent reads a key from env, disk or <code>/proc/&lt;pid&gt;/environ</code> and sends it to an attacker-controlled destination.</td><td>Agent never holds the secret (L3); placeholder only; <code>env_passthrough</code> for secrets prohibited; response redaction.</td></tr>
+<tr><td><b>Confused deputy</b></td><td>Agent uses a legitimate grant for a purpose or audience the user did not intend.</td><td><code>sub</code>/<code>act</code> separation, RFC 8707 audience binding, named permission sets (L2).</td></tr>
+<tr><td><b>Tool poisoning / rug pull</b></td><td>An MCP server or tool description is malicious, or changes after approval.</td><td>Vetted, signed tool registry; pinned versions; description hash checked at load (L4/L7).</td></tr>
+<tr><td><b>Privilege escalation via sub-agents</b></td><td>A spawned agent requests broader access than its parent holds.</td><td>Intersection rule (P6), delegation depth limit, chain in audit log.</td></tr>
+<tr><td><b>Sandbox escape / host access</b></td><td>Agent breaks out to the host, other sessions, or the control plane.</td><td>Runtime isolation (L5); broker and vault outside the sandbox; mTLS with attested identity only.</td></tr>
+<tr><td><b>Stolen token replay</b></td><td>A token obtained elsewhere is replayed from a different workload or location.</td><td>Sender-constraining: mTLS / DPoP / WIMSE proof token bound to method, path and audience.</td></tr>
+<tr><td><b>Stale access after revocation</b></td><td>User revokes, employee leaves, or an incident is declared — but cached tokens keep working.</td><td>Short TTLs plus SSF/CAEP signals propagated to broker, gateway and IdP in seconds (L6).</td></tr>
+<tr><td><b>Cross-tenant leakage</b></td><td>One tenant’s agent, grant or secret is reachable by another tenant.</td><td>Per-tenant trust domain, namespace, KMS key and policy set (L7); tenant ID in every token and audit record.</td></tr>
+</table>
+</div>
+<div class="page">
+<h3 style="font-size:15pt;border-bottom:2.5pt solid #0e7c7b;padding-bottom:6pt;color:#0f2040;margin-top:0">3 (continued) &nbsp; Trust boundaries</h3>
+<h3>Trust boundaries</h3>
+<p>There are four boundaries, and credentials cross only one of them — into the gateway, never into the sandbox.</p>
+<ol>
+<li><b>Sandbox boundary (untrusted).</b> Everything inside the runtime is assumed compromisable: agent code, model output, tool results, files it writes. It may hold placeholders and short-lived, sender-constrained session tokens only.</li>
+<li><b>Gateway boundary (enforcement).</b> The gateway is trusted to enforce policy and inject credentials, and is therefore small, separately deployed, and independently auditable. It is the only component allowed to call the broker.</li>
+<li><b>Broker / vault boundary (secrets).</b> Holds refresh tokens and machine secrets, envelope-encrypted. Only the gateway may request a mint, and only with a valid agent identity plus a valid delegation grant.</li>
+<li><b>Control plane boundary (governance).</b> Registry, policy authoring, grant administration and audit. Administrators here cannot read plaintext secrets; that requires KMS access under separate duty.</li>
+</ol>
+<div class="warn"><b>Isolation is not secret hygiene.</b> An agent inside a hardware-isolated microVM can still exfiltrate a key it received at startup, over an allowed network path, in a single request. Runtime isolation (Layer 5) and credential design (Layer 3) are separate controls and both are required.</div>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>4</span></div>
+</div>
+
+<div class="page">
+<h2>4 &nbsp; Layered reference architecture</h2>
+<p>The stack follows the Agentic Identity Management System (AIMS) composition adopted into the IETF WIMSE work: workload identity, user delegation, proof of possession, authorisation decisions, real-time revocation and call-chain propagation — plus the runtime and control plane an enterprise deployment needs around them.</p>
+<div class="diagram">
+<div class="layer"><div class="layer-num">7</div><div class="layer-body"><b>Enterprise control plane</b> — agent &amp; tool registry, policy authoring, grant administration, governance approvals, audit store, tenant management. One control plane, many data planes.</div></div>
+<div class="layer"><div class="layer-num">6</div><div class="layer-body"><b>Audit, revocation, observability</b> — signed append-only audit, OpenTelemetry traces, SSF/CAEP signals, kill switches per agent / grant / user / session.</div></div>
+<div class="layer"><div class="layer-num">4</div><div class="layer-body"><b>Policy + gateway (PEP/PDP)</b> — OPA / Cedar / AuthZEN decision per call; gateway enforces, exchanges tokens, injects credentials, redacts responses. <i>The only way out.</i></div></div>
+<div class="layer"><div class="layer-num">3</div><div class="layer-body"><b>Credential vault + broker</b> — user OAuth delegations (broker) + machine dynamic secrets (vault). Mints short-lived tokens to the gateway only.</div></div>
+<div class="layer"><div class="layer-num">2</div><div class="layer-body"><b>Human delegation</b> — consent to a named permission set for a named agent; RFC 8693 exchange; <code>sub</code> + <code>act</code>; sub-agent narrowing.</div></div>
+<div class="layer"><div class="layer-num">1</div><div class="layer-body"><b>Workload identity</b> — SPIFFE ID per agent and per session, attested by SPIRE, SVID credentials, mTLS + proof-of-possession.</div></div>
+<div class="layer"><div class="layer-num">5</div><div class="layer-body"><b>Sandbox runtime (pluggable)</b> — local OS sandbox, microVM or cloud sandbox via the Runtime Adapter (Section 9). Holds placeholders only. No direct egress.</div></div>
+</div>
+<h3>How one tool call flows</h3>
+<ol>
+<li>Agent decides to call a tool. It sends the request — tool name, arguments, placeholder credential — to the gateway. It has no other network path.</li>
+<li>Gateway authenticates the workload: SVID over mTLS, plus a proof token bound to this method and path.</li>
+<li>Policy engine evaluates: agent identity, user <code>sub</code>, grant, tool and arguments, destination, data classification, time, and what this session has already done. Decision: allow, deny, or step up to human approval.</li>
+<li>On allow, gateway asks the broker to exchange the delegation for an audience-bound access token for exactly this downstream service. Broker checks the grant is live and returns the token to the gateway only.</li>
+<li>Gateway injects the token, makes the call, redacts any credential material from the response, and returns the result with the placeholder restored.</li>
+<li>Every step is written to the audit log with the full delegation chain, and emitted as a trace.</li>
+</ol>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>5</span></div>
+</div>
+
+<div class="page">
+<h2>4A &nbsp; Modularity: use parts, swap parts, keep the contracts</h2>
+<p>Yes — this architecture is designed to be used in parts. It is a set of contracts, not a monolith. A layer can be replaced by a product you already run, provided the replacement honours the contract at its boundary. If it does, nothing above or below it changes. If it does not, the gap is named, not hidden.</p>
+<table>
+<tr><th style="width:22%">Boundary</th><th style="width:38%">Contract (the only thing neighbours may rely on)</th><th>You may substitute</th></tr>
+<tr><td><b>Identity</b></td><td>Attested SPIFFE ID + SVID; proof token bound to method, path, audience</td><td>SPIRE, cloud workload identity, or a provider that can issue an equivalent attested ID</td></tr>
+<tr><td><b>Delegation</b></td><td>Grant record + RFC 8693 exchange; <code>sub</code> / <code>act</code>; RFC 8707 audience</td><td>Zalando broker, or your IdP / broker if it models per-agent consent</td></tr>
+<tr><td><b>Vault / Broker</b></td><td><code>POST /v1/exchange</code> and <code>/v1/mint</code> to the gateway only; no refresh token out</td><td>Infisical, OpenBao (not Vault Enterprise), cloud KMS-backed vault</td></tr>
+<tr><td><b>Policy</b></td><td>AuthZEN-style decision: allow / deny / step-up / allow-with-obligations, per call</td><td>OPA, Cedar, or a managed PDP behind the same interface</td></tr>
+<tr><td><b>Gateway / Egress</b></td><td>PEP: check policy, exchange, inject, redact, log — on every outbound path</td><td>Your gateway, a sidecar, a provider transform, or Northflank egress (next page)</td></tr>
+<tr><td><b>Runtime</b></td><td>Adapter: Create, Attest, InjectPlaceholder, RouteEgress, Observe (Section 9)</td><td>Any sandbox in Section 9, plus new providers via the same adapter</td></tr>
+<tr><td><b>Audit</b></td><td>One signed record per decision / exchange, in the Section 11 schema</td><td>WORM store, SIEM, or your existing audit pipeline if it preserves the schema</td></tr>
+</table>
+<div class="warn"><b>Correction in v1.3 — the Section 4A vs Section 14 contradiction, resolved.</b> v1.2 listed Nango as a substitute for the delegation broker and “OpenBao / Vault” as a vault substitute. Both contradict Section 14 and Principle P10, which require every security control in the core path to be available in a free open source release. The contradiction is resolved in favour of Section 14 / P10: <b>Nango is not a substitute for the delegation broker in the core path.</b> A broad-coverage vault may be used only at the edge, for SaaS breadth, and only where its audit, rotation, dynamic-secret and revocation controls are available without a paid tier — its audit sits behind a paid tier, so it does not meet that test today. <b>OpenBao is the free substitute</b> where a Vault-compatible API is wanted; no Vault Enterprise edition is in the core path.</div>
+<h3>Partial adoption patterns — what you get, and what you do not</h3>
+<table>
+<tr><th>Pattern</th><th>Adopt first</th><th>Gain</th><th>Not yet guaranteed</th></tr>
+<tr><td><b>Broker + gateway only</b></td><td>Layers 3 + 4 on your current sandbox</td><td>Agent never holds a long-lived secret; per-call injection</td><td>Attested workload identity; use a service identity and narrow grants until Layer 1 lands</td></tr>
+<tr><td><b>Identity + policy only</b></td><td>Layers 1 + 4, existing vault</td><td>Attributable, per-call decisions</td><td>Secret hygiene if the vault still hands tokens to the agent</td></tr>
+<tr><td><b>Runtime only</b></td><td>Layer 5 adapter</td><td>Isolation and portable lifecycle</td><td>Almost nothing about credentials — isolation alone does not stop exfiltration (Section 3)</td></tr>
+<tr><td><b>Full stack</b></td><td>Layers 1-7</td><td>All Section 24 criteria</td><td>—</td></tr>
+</table>
+<p class="small">Non-negotiables in any pattern: (1) no long-lived secret inside the sandbox, (2) a policy decision per call or a documented exception, (3) an audit record for every exchange. Drop one and do not claim conformance for that guarantee.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>5A</span></div>
+</div>
+<div class="page">
+<h2>4A (continued) &nbsp; Substitution in practice</h2>
+<h3>Example: use the Northflank egress proxy instead of building your own</h3>
+<p>On Northflank BYOC you already have egress covered. Keep it. The spec's "gateway" is three functions, and only one of them is egress transport:</p>
+<table>
+<tr><th style="width:28%">Gateway function</th><th>With Northflank egress</th></tr>
+<tr><td><b>1. Egress transport</b> — force traffic out one path, allow-list destinations</td><td><b>Northflank.</b> Its proxy / network rules are the <code>RouteEgress</code> implementation. Declare its mechanism and bypass risk in the adapter profile (Section 9).</td></tr>
+<tr><td><b>2. Policy enforcement</b> — per-call allow / deny / step-up</td><td><b>Yours.</b> A thin PEP — sidecar or service in the same VPC — that Northflank traffic is routed through, or a hook Northflank calls before forwarding. If Northflank cannot call a PDP or return a step-up, the PEP sits in front of it: sandbox → PEP → Northflank egress → downstream.</td></tr>
+<tr><td><b>3. Credential injection</b> — exchange, inject, redact</td><td><b>Shared.</b> The PEP (or a Northflank transform, where it supports per-destination header injection) calls the broker, swaps placeholder → token outbound and token → placeholder inbound, and writes the audit record.</td></tr>
+</table>
+<p>That chain preserves every guarantee: the agent still holds only a placeholder, the broker still mints only to the enforcement point, and revocation still works. What you must verify — and record — is that Northflank egress cannot be bypassed from the sandbox (direct IP, DNS, IPv6), that injection is per-destination, and that the decision ID is logged on both sides so the two logs join. Using Northflank egress <i>alone</i>, with no PEP or broker, gives you destination control only; it does not give you credential security.</p>
+<div class="callout"><b>The general rule:</b> a provider feature may replace a <i>function</i> inside a layer. It may not silently replace the <i>layer's contract</i>. Map the function, prove the contract, record it in the adapter / component profile.</div>
+<h3>Adding a new provider — sandbox, vault, IdP, or SaaS broker</h3>
+<ol>
+<li><b>Implement the adapter / connector</b> for that boundary only (Section 9 capabilities for a sandbox; <code>/v1/exchange</code> for a broker; OIDC/SAML + SCIM for an IdP).</li>
+<li><b>Declare a capability profile:</b> what it can attest, how it forces egress, which injection channels it supports, known weaknesses.</li>
+<li><b>Let policy consume the profile:</b> weaker attestation or egress = narrower grants automatically, not a manual exception.</li>
+<li><b>Run the conformance suite</b> (Section 19): bypass, secret-scan, destroy, resume-re-attest and cross-tenant tests for that provider.</li>
+<li><b>Register it</b> in the control plane with owner, version and verified date. No changes to identity, delegation, policy language or audit schema.</li>
+</ol>
+<p>If adding a provider requires changing any of those four, it is not an adapter — it is a redesign, and it goes through the RFC process in Section 18.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>5B</span></div>
+</div>
+
+<div class="page">
+<h2>5 &nbsp; Identity model: the agent is a workload</h2>
+<p>Every agent, and every session of that agent, has one stable identifier for its lifetime, unique inside its trust domain:</p>
+<pre>spiffe://&lt;tenant&gt;.example/agents/&lt;agent-name&gt;/session/&lt;session-id&gt;
+spiffe://acme.example/agents/code-reviewer/session/01J…ABC
+spiffe://acme.example/agents/inbox-triage            (the long-lived agent)
+spiffe://acme.example/gateway/prod-1                 (platform workloads use the same scheme)</pre>
+<p>The long-lived agent ID identifies <i>what it is</i>; the session ID identifies <i>this run</i>. Policy, grants and audit MUST be able to reference either, and a kill switch MUST exist at both granularities.</p>
+<h3>Attestation before issuance</h3>
+<p>Identity is not self-asserted. A SPIRE agent attests the workload — which node, which container or microVM, which signed image digest, which sandbox profile, which tenant namespace — and only then does the SPIRE server issue a credential. In cloud and BYOC deployments, node attestation uses the platform’s own evidence (cloud instance identity, Kubernetes service account, TPM where available). An unattested workload gets no SVID, and without an SVID the gateway will not talk to it.</p>
+<h3>Credential forms</h3>
+<table>
+<tr><th>Use</th><th>Form</th><th>Lifetime</th><th>Notes</th></tr>
+<tr><td>Workload-to-gateway transport</td><td>X.509-SVID, mTLS</td><td>1 hour, auto-rotated</td><td>Rotation is continuous and does not restart the session.</td></tr>
+<tr><td>Workload-to-service calls where mTLS is unavailable</td><td>JWT-SVID</td><td>5–15 minutes</td><td>Audience MUST be the specific service.</td></tr>
+<tr><td>Per-request proof</td><td>WIMSE Proof Token / DPoP</td><td>Single request / minutes</td><td>Bound to method, path, audience and the workload key — a stolen token is not replayable elsewhere.</td></tr>
+<tr><td>Human delegation</td><td>OAuth access token via broker</td><td>5–15 minutes</td><td>See Section 6. Never issued to the agent directly.</td></tr>
+</table>
+<p><b>Prohibited as agent identity:</b> static API keys, long-lived personal access tokens, shared service-account keys checked into config, and any credential delivered in a prompt or task body. Credentials are obtained out-of-band by the platform, never supplied by the user in conversation. AIMS treats API keys as an identity anti-pattern for agents; this spec adopts that position.</p>
+<h3>Identity lifecycle</h3>
+<ul>
+<li><b>Register</b> — agent is created in the registry with owner, purpose, allowed tools and data classifications. No registry entry, no identity.</li>
+<li><b>Attest and issue</b> — per session, as above.</li>
+<li><b>Rotate</b> — automatically, well before expiry; a session MUST survive rotation.</li>
+<li><b>Suspend</b> — stop new mints immediately while preserving audit; used for investigation.</li>
+<li><b>Revoke and retire</b> — SVID issuance stops, existing proof tokens fail at next use, grants are withdrawn, registry entry is tombstoned (not deleted, so audit references resolve).</li>
+</ul>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>6</span></div>
+</div>
+
+<div class="page">
+<h2>6 &nbsp; Delegation and OAuth: on whose behalf, for what</h2>
+<p>Workload identity answers “which agent”. Delegation answers “which person authorised it, to do what, where”. Both travel together on every call.</p>
+<h3>The grant</h3>
+<p>A grant is a first-class, user-visible record — not a scope string buried in a redirect. It records: the user, the agent, a <b>named permission set</b> written in human language (“Read and draft email; cannot send”), the services it covers, an expiry, and a revocation handle. Permission sets are curated bundles mapped internally to OAuth scopes; users consent to the bundle, never to raw scopes.</p>
+<p>One provider login can back many grants. Withdrawing a single grant stops that agent. Ending the provider login cuts off every agent that relied on it. Both actions MUST take effect on the next token exchange, not at next natural expiry.</p>
+<h3>Token exchange flow</h3>
+<ol>
+<li>User authenticates to the platform via the enterprise identity provider (IdP) and consents to a grant for a specific agent. The broker stores the resulting provider refresh token, encrypted.</li>
+<li>At call time the gateway presents the agent’s identity and the grant reference to the broker.</li>
+<li>Broker performs an RFC 8693 token exchange: the effective permission is the <b>intersection</b> of the user’s authority and the agent’s registered capability.</li>
+<li>Broker returns a short-lived access token whose audience is bound with an RFC 8707 resource indicator to exactly one downstream service. The token goes to the gateway, not the agent.</li>
+<li>The downstream service validates audience, <code>sub</code>, <code>act</code> and sender-constraint before acting.</li>
+</ol>
+<h3>Sub-agents and call chains</h3>
+<p>When an agent spawns or calls another agent, the child’s token carries the full <code>act</code> chain. The child’s effective permission is the intersection of the chain — it can only narrow. Maximum delegation depth SHOULD be 3 and MUST be configurable per tenant. The complete chain is written to the audit log for every leaf call, so a reviewer can reconstruct who ultimately authorised an action taken four hops away.</p>
+<h3>MCP and absent-user cases</h3>
+<p>For Model Context Protocol (MCP) servers, conformance means OAuth 2.1 with PKCE mandatory, resource indicators mandatory, audience validation by the server, and Client ID Metadata Documents preferred over dynamic registration. For an agent acting when the user is not present (scheduled automations, inbox triage), use enterprise-managed authorisation: the corporate IdP issues a short-lived identity assertion (ID-JAG, typically 300 seconds) addressed to the target server’s authorisation server, which trades it for an audience-restricted token. There is no “offline god token” for unattended agents — unattended work uses narrower grants, not longer ones.</p>
+<table>
+<tr><th>Token</th><th>TTL</th><th>Scope rule</th></tr>
+<tr><td>IdP identity assertion (ID-JAG)</td><td>~300 s</td><td>Addressed to one authorisation server</td></tr>
+<tr><td>Broker-minted access token</td><td>5–15 min</td><td>Minimum scopes for the task; single audience</td></tr>
+<tr><td>Gateway session token</td><td>≤ 1 hour</td><td>Session only; re-attestation on resume</td></tr>
+<tr><td>Provider refresh token</td><td>Until grant revoked</td><td>Broker only; never leaves the vault boundary</td></tr>
+</table>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>7</span></div>
+</div>
+<div class="page">
+<h2>7 &nbsp; Policy model and approval workflows</h2>
+<p>Policy is evaluated per call, because the risk of a call depends on its arguments and on what the session has already done — reading ten files then sending an external email is a different event from either action alone.</p>
+<h3>Decision inputs</h3>
+<div class="grid2">
+<div class="card"><b>Who</b><br>Agent SPIFFE ID, session ID, tenant, agent owner, registered capability set, image digest and sandbox profile.</div>
+<div class="card"><b>For whom</b><br>User <code>sub</code>, grant ID, permission set, grant expiry, full <code>act</code> chain and delegation depth.</div>
+<div class="card"><b>What</b><br>Tool / MCP server and version, method, full arguments (redacted for logging), destination service and audience.</div>
+<div class="card"><b>Context</b><br>Data classification of the target, time, source network, session history — prior calls, volumes, destinations — and current risk signals (CAEP).</div>
+</div>
+<h3>Decision outcomes</h3>
+<ul>
+<li><b>Allow</b> — proceed to token exchange and injection.</li>
+<li><b>Deny</b> — return a structured denial the agent can reason about (“sending externally requires approval”) without leaking policy internals.</li>
+<li><b>Step up</b> — pause the call and request human approval (below).</li>
+<li><b>Allow with obligations</b> — proceed but redact fields, cap volume, watermark output, or require a second agent to review.</li>
+</ul>
+<p>Implementation: a Policy Decision Point (PDP) using Open Policy Agent (OPA) or Cedar, exposed over an AuthZEN-compatible interface so the PDP can be replaced without rewriting enforcement points. Policy is versioned, reviewed and deployed like code, with tests run against recorded decision cases. The Policy Enforcement Point (PEP) is the gateway; there MUST be no enforcement point that is not also a logging point.</p>
+</div>
+<div class="page">
+<h3 style="font-size:15pt;border-bottom:2.5pt solid #0e7c7b;padding-bottom:6pt;color:#0f2040;margin-top:0">7 (continued) &nbsp; Approval workflows and tool registry</h3>
+<h3>Human approval for high-impact actions</h3>
+<p>Approval is just-in-time and specific, never a blanket “trust this agent”. The approver sees: the agent, the user it acts for, the exact action and arguments in readable form, the destination, and what the session has done so far. Approval binds to that single call (or a narrowly defined batch), expires in minutes, and is recorded in the audit log with the approver’s identity.</p>
+<table>
+<tr><th>Action class</th><th>Default</th></tr>
+<tr><td>Read within the user’s own data, allow-listed tools</td><td>Allow, log</td></tr>
+<tr><td>Write / modify, create shares, open pull requests</td><td>Allow if granted; step up for external or shared destinations</td></tr>
+<tr><td>Send (email, message, post), spend money, merge, publish</td><td>Step up — human approval required</td></tr>
+<tr><td>Delete, grant access to others, change security settings, export in bulk</td><td>Step up + second approver or deny, per tenant policy</td></tr>
+</table>
+<h3>Tool and agent registry as a policy input</h3>
+<p>Only vetted tools may be called. Registration records the publisher, version, description hash, required permissions and data classifications handled. The gateway refuses unregistered tools and refuses a registered tool whose description hash has changed since approval — the control for tool poisoning and post-approval “rug pulls”. The same registry governs A2A: only signed Agent Cards from registered agents are accepted.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>8</span></div>
+</div>
+
+<div class="page">
+<h2>8 &nbsp; Credential vault and broker: where secrets live</h2>
+<p>Two different kinds of secret need two different stores: an OAuth delegation broker is not a general secrets manager, and a secrets manager has no concept of per-user, per-agent consent.</p>
+<div class="grid2">
+<div class="card"><b>A. User OAuth broker</b><br>Holds provider refresh tokens per user, grant records, and consent state. Mints access tokens by exchange at call time. Reference pattern: Zalando’s Agentic Identity Broker — per-agent consent, named permission sets, revocable grants, tokens returned only to the gateway. For breadth across many SaaS APIs, a broad-coverage vault may be evaluated (Section 14) only where audit, session and revocation controls are available without a paid tier (Section 8A).</div>
+<div class="card"><b>B. Machine secrets vault</b><br>Cloud credentials, API keys, database credentials, certificates. Dynamic secrets minted on demand with a lease; automatic and bulk revocation. Reference: Infisical (MIT-licensed core, self-hosted) or OpenBao (MPL 2.0, the community fork of Vault) with per-agent machine identities (Kubernetes, cloud IAM, OIDC, SPIFFE). No enterprise edition is required for any control named in this spec.</div>
+</div>
+<h3>Broker interface (normative)</h3>
+<pre>POST /v1/exchange
+  authenticated by: gateway SVID (mTLS)
+  body: { agent_id, session_id, grant_id, audience,
+          requested_permission_set, act_chain[] }
+  returns: { access_token, expires_in, audience, obligations[] }
+  errors:  grant_revoked | grant_expired | scope_exceeds_grant |
+           agent_suspended | audience_not_granted
+
+POST /v1/mint          (machine secrets, dynamic lease)
+POST /v1/revoke        (grant, session, agent, or user — cascading)
+GET  /v1/grants?user=  (user-visible grant list, for consent UX)</pre>
+<p>Rules: the broker MUST authenticate the gateway workload, MUST verify the grant is live at exchange time, MUST NOT return a refresh token to any caller, and MUST audit every exchange, mint and revocation — including failures.</p>
+<h3>Storage and key management</h3>
+<ul>
+<li>Refresh tokens and secrets are envelope-encrypted: a per-tenant data key wrapped by a KMS / HSM key. Plaintext exists only in broker memory, only to mint.</li>
+<li>Per-tenant KMS keys, so tenant off-boarding is crypto-shredding, and a key compromise is tenant-scoped.</li>
+<li>Rotation of provider credentials and vault leases is automatic; the platform owns rotation (Section 8A).</li>
+<li>All vault access goes through the SecretProvider contract in Section 8A; backends are added behind that interface only.</li>
+<li>Local developer credential tools (Amazon credsd, fnox and similar) are acceptable for a single developer’s workstation. They MUST NOT be used as the enterprise broker: they have no per-agent consent, no multi-user grant model, and no central revocation.</li>
+</ul>
+<div class="callout"><b>Storage is not the hard part — consent and revocation are.</b> Choose the broker on grant semantics, exchange behaviour and revocation latency; encryption at rest is table stakes.</div>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>9</span></div>
+</div>
+
+<div class="page">
+<h2>8A &nbsp; Secrets integration: the broker is the only reader of the vault</h2>
+<p>The ideal integration is a rule before it is a product: <b>the broker is the only component that ever reads the vault. The agent never does, and neither does the sandbox or the gateway.</b> The gateway receives only the credential minted for one call, injects it at egress, and redacts it from the response. Everything else — backend, rotation, encryption — sits behind one interface, so backends can be swapped without touching policy, gateway or audit code.</p>
+<div class="diagram"><b>How a secret flows</b><br>
+Agent (placeholder only) &rarr; Gateway: policy check for this call &rarr; Broker: <code>/v1/exchange</code> or <code>/v1/mint</code> with agent identity + grant + destination &rarr; SecretProvider: mint or read, scoped to that agent, team and destination &rarr; Gateway: inject at egress, redact in response. The agent sees the placeholder at every step.</div>
+<h3>SecretProvider interface (normative)</h3>
+<pre>interface SecretProvider        // implemented per backend; called ONLY by the broker
+  Get(ref, ctx)        -> value            // static secrets: the exception, not the default
+  MintLease(ref, scope, ttl)
+                       -> { lease_id, credential, expires_at }
+  Rotate(ref)          -> new version      // old version stays valid until its leases expire
+  Revoke(selector)     -> revoked_count    // selector: lease | grant | agent | user | team | tenant
+  Describe(ref)        -> { backend, dynamic, rotation, ttl_bounds }
+
+ctx = { tenant_id, team_id, agent_id, session_id, grant_id, audience }</pre>
+<ul>
+<li><b>Broker-only reads.</b> The provider MUST authenticate the caller as the broker workload — by SPIFFE SVID, Kubernetes service account, or cloud workload identity — and MUST reject calls from sandboxes, gateways and agents. No vault credential is ever placed in a sandbox, an environment variable, or a mounted file.</li>
+<li><b>No pass-through.</b> <code>env_passthrough</code>, <code>.env</code> files and startup injection of real secrets are prohibited for provider-managed secrets, for the reason given in Section 10: a value in <code>/proc/&lt;pid&gt;/environ</code> or on disk is a value a compromised agent can exfiltrate.</li>
+<li><b>Scoped at mint.</b> Every <code>MintLease</code> is bound to the <code>ctx</code> that requested it. A credential minted for one agent, team or destination MUST NOT be reusable by another, and the provider MUST enforce the TTL bounds in <code>Describe</code>.</li>
+</ul>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>9A</span></div>
+</div>
+<div class="page">
+<h3 style="font-size:15pt;border-bottom:2.5pt solid #0e7c7b;padding-bottom:6pt;color:#0f2040;margin-top:0">8A (continued) &nbsp; Free backends, rotation, encryption, revocation</h3>
+<h3>Backends: free and open source only</h3>
+<table>
+<tr><th style="width:26%">Backend</th><th>Use it for</th></tr>
+<tr><td><b>Infisical — MIT core, self-hosted</b> (default)</td><td>Machine identities, dynamic secrets for databases and cloud targets, rotation and audit. The self-hosted MIT core is the reference backend; no Infisical enterprise licence is required for any control in this spec.</td></tr>
+<tr><td><b>OpenBao — MPL 2.0</b></td><td>The free, community-governed alternative where a Vault-compatible API is wanted: dynamic database and cloud credentials, leases, transit encryption and mass revocation. Use OpenBao, not a paid Vault enterprise edition.</td></tr>
+<tr><td><b>Cloud secret managers</b> (AWS Secrets Manager, Google Secret Manager, Azure Key Vault)</td><td>Secrets that already live in a cloud estate. The broker reaches them with workload identity (IRSA, Workload Identity, managed identity) — so there is no long-lived cloud key to protect either — and reads at request time only. They are infrastructure the tenant already runs, never a licence for a security control.</td></tr>
+<tr><td><b>Laptop provider</b> (OS keychain / Secret Service; credsd, fnox)</td><td>A developer’s own workstation only, behind the same interface. Single-user, no per-agent consent — never the team or enterprise store.</td></tr>
+</table>
+<h3>Dynamic first, rotation without restart</h3>
+<ul>
+<li><b>Dynamic by default.</b> Database, cloud and SaaS credentials that can be minted per session MUST be: TTL 5–60 minutes, auto-revoked on lease expiry, session end or grant revocation.</li>
+<li><b>Static only as a documented exception.</b> Where a provider cannot mint dynamically, rotate on a published schedule with old and new versions overlapping briefly. The broker always serves the current version on the next mint, so rotation needs no agent restart and no redeploy.</li>
+<li><b>Envelope encryption, per tenant and per team.</b> Stored secrets and OAuth refresh tokens are encrypted under a per-team data key, wrapped by a per-tenant key-encryption key held in a KMS, HSM or OpenBao transit. Plaintext exists only in broker memory, only to mint. Tenant off-boarding is crypto-shredding; one team’s keys cannot decrypt another team’s secrets.</li>
+<li><b>Audit and break-glass revocation.</b> Every <code>Get</code>, <code>MintLease</code>, <code>Rotate</code> and <code>Revoke</code> emits the Section 11 audit record with a hashed secret reference — never the value. One <code>Revoke</code> call by tenant, team, user, agent or grant kills every outstanding lease for that selector, and the revocation propagates by SSF / CAEP (Section 11), not by waiting for TTLs.</li>
+</ul>
+<div class="warn"><b>The no-paywall rule (normative).</b> An implementation conforms only if every security control it relies on — audit, rotation, dynamic secrets, RBAC, revocation and HA — is present in the free open source release it deploys. A backend that withholds any of these behind an enterprise or paid tier MUST NOT be the core store. Licences of all core components (MIT, Apache 2.0, MPL 2.0) are listed in the release SBOM (Section 19), so an adopter can verify this without a sales call.</div>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>9B</span></div>
+</div>
+
+<div class="page">
+<h2>9 &nbsp; Pluggable sandbox runtime adapter</h2>
+<p>The runtime is the most replaceable part of this architecture, and the part vendors differentiate on most. This spec therefore defines a single adapter contract and requires that Layers 1–4 and 6–7 behave identically behind it. Adding a provider means writing an adapter, not revisiting identity, delegation or policy.</p>
+<h3>Adapter contract</h3>
+<table>
+<tr><th style="width:24%">Capability</th><th>What the adapter MUST provide</th></tr>
+<tr><td><code>Create / Destroy</code></td><td>Create an isolated session from a signed image / template, with tenant and session labels; destroy it and wipe its filesystem on end. Report the runtime’s own session ID mapped to the platform session ID.</td></tr>
+<tr><td><code>Attest</code></td><td>Evidence SPIRE (or the identity layer) can verify: runtime type, image digest, tenant namespace, node / region. If the runtime cannot supply attestation evidence, the adapter MUST say so — the gateway then applies a compensating policy (narrower grants, no high-impact actions).</td></tr>
+<tr><td><code>InjectPlaceholder</code></td><td>Placeholders for credentials into the session (env or file) — never real secrets. Declare which injection channels it supports.</td></tr>
+<tr><td><code>RouteEgress</code></td><td>Force all outbound traffic through the gateway: by network policy, proxy configuration, firewall rule or in-runtime hook, depending on provider. Declare the mechanism and its bypass risk. “Agent could unset the proxy variable” is a declared weakness, not a surprise.</td></tr>
+<tr><td><code>Observe</code></td><td>Session lifecycle events, process exit, and (where available) listening ports and filesystem changes, streamed to the audit layer.</td></tr>
+<tr><td><code>Snapshot / Resume</code> (optional)</td><td>Pause and resume. On resume the platform MUST re-attest and re-mint; a resumed session never inherits live tokens from before the pause.</td></tr>
+</table>
+<p>Adapters declare a capability profile, and policy consumes it. A runtime with strong egress enforcement and attestation can be granted broader permission sets; a weaker local runtime gets narrower ones automatically. Security posture follows evidence, not vendor claims.</p>
+</div>
+<div class="page">
+<h3 style="font-size:15pt;border-bottom:2.5pt solid #0e7c7b;padding-bottom:6pt;color:#0f2040;margin-top:0">9 (continued) &nbsp; Capability matrix</h3>
+<h3>Capability matrix</h3>
+<table>
+<tr><th>Runtime</th><th>Isolation</th><th>Egress control</th><th>Credential injection pattern</th></tr>
+<tr><td><b>Local OS sandbox</b> — Omnibox (<code>bwrap</code> / Seatbelt), Anthropic <code>srt</code>, nono, NVIDIA OpenShell (local)</td><td>OS namespaces / Seatbelt profile, deny-by-default filesystem and network</td><td>In-process / local proxy; dotfile masking</td><td>Local gateway + broker over Unix socket; placeholder swap in the local proxy</td></tr>
+<tr><td><b>Omnigent on Northflank BYOC</b></td><td>Container / sandbox profile in the customer’s cluster</td><td>Cluster egress rules + gateway service in the same VPC</td><td><code>credential_proxy</code> source: mTLS service or Unix socket, refreshed on an interval (Section 10)</td></tr>
+<tr><td><b>E2B</b></td><td>Firecracker microVM per sandbox</td><td>Per-host egress / request transforms at the host layer</td><td>Host-side transform fills the secret at request time (e.g. <code>Secret.fill</code> pattern); sandbox holds placeholder</td></tr>
+<tr><td><b>Daytona</b></td><td>Container-based sandbox</td><td>Platform egress controls; no native credential injection</td><td>Chain the platform gateway as a sidecar / proxy — adapter sets proxy config and blocks direct egress by policy</td></tr>
+<tr><td><b>Modal</b></td><td>Container sandbox (gVisor-class isolation)</td><td>Platform egress controls; no native injection</td><td>As Daytona: gateway proxy chained in front of outbound calls</td></tr>
+<tr><td><b>Vercel Sandbox</b></td><td>Firecracker microVM</td><td>Firewall rules with request <code>transform</code></td><td>Firewall transform injects the credential on matching destinations</td></tr>
+<tr><td><b>Cloudflare Sandbox</b></td><td>Container in Workers platform</td><td>Outbound handlers in a Worker</td><td>Worker outbound handler performs exchange + injection before the request leaves</td></tr>
+<tr><td><b>Microsandbox</b></td><td>microVM, self-hostable</td><td>Host-controlled networking</td><td>Host gateway pattern as for E2B / SPACE-class runtimes</td></tr>
+</table>
+<p class="small">Provider capabilities change quickly. The matrix records the integration <i>pattern</i> to implement, not a guarantee of a provider’s current feature set — verify each provider’s current egress and injection behaviour during adapter implementation, and record what you verified in the adapter’s capability profile.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>10</span></div>
+</div>
+
+<div class="page">
+<h2>9 (continued) &nbsp; Runtime selection and conformance</h2>
+<h3>Reference patterns by isolation class</h3>
+<p><b>MicroVM + host gateway (preferred for fleets).</b> Perplexity’s SPACE (open-sourced October 2026, Firecracker per task, host gateway adding credentials only for policy-named destinations, E2B-compatible API) and Tencent’s CubeSandbox (KVM microVM, eBPF egress filtering plus an L7 credential-injecting proxy) are the clearest open references. Amazon’s Strands Box takes the complementary approach — OS-level containment with a policy engine (Dogwood) that considers action history, and interpreters running in a trusted process outside the sandbox. Its lesson generalises: policy belongs outside the thing it polices.</p>
+<p><b>Container + sidecar gateway (pragmatic for Kubernetes / BYOC).</b> The gateway runs as a service or sidecar in the customer cluster; network policy denies all egress except to the gateway. This is the natural fit for Northflank BYOC, Daytona and Modal, and for any Kubernetes-based estate.</p>
+<p><b>Local OS sandbox (developer workstations).</b> No VM: kernel-enforced filesystem and network restrictions (Landlock / Seatbelt / bubblewrap), a local gateway process, and a local broker over a Unix socket. Lower isolation than a microVM, so policy compensates: narrower grants by default, and no unattended high-impact actions.</p>
+<h3>What every adapter must prove in testing</h3>
+<ul>
+<li>An agent process cannot open a direct outbound connection that bypasses the gateway (tested, not assumed — including via DNS, raw sockets and IPv6 where the runtime permits them).</li>
+<li>No real credential is discoverable in the session: not in env, files, process memory dumps the agent can trigger, or its own output history.</li>
+<li>Destroy actually destroys: filesystem, placeholders and session tokens are gone, and the session ID cannot be replayed.</li>
+<li>Resume re-attests: a snapshotted session resumed later must obtain fresh tokens through a fresh policy decision.</li>
+<li>Cross-session isolation: one session cannot address another session’s filesystem, network namespace or gateway session token.</li>
+</ul>
+<div class="warn"><b>Do not let a provider’s “secrets” feature substitute for the broker.</b> Several providers will store a secret and inject it into the sandbox at start. That puts a long-lived secret inside the trust boundary this architecture exists to keep it out of. Use provider secret stores, if at all, only for the gateway’s own bootstrap credential — never for user or downstream-service credentials.</div>
+<h3>Portability test</h3>
+<p>An implementation conforms on portability if the same agent, grant and policy produce the same allow / deny decisions and the same audit record shape on at least two different adapters (for example, local OS sandbox and one cloud microVM runtime), with differences limited to the capability-driven narrowing described above. This test SHOULD be part of continuous integration for the platform, not a one-off migration check.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>11</span></div>
+</div>
+<div class="page">
+<h2>10 &nbsp; Gateway and integration details</h2>
+<p>The gateway is one logical component with three faces: an MCP / tool gateway, an A2A gateway for agent-to-agent calls, and an HTTP egress proxy for everything else. All three share the same policy check, token exchange and audit write. An agent MUST NOT be able to reach a tool by a path that skips any of the three steps.</p>
+<h3>Placeholders</h3>
+<p>The agent is given a stable, recognisable placeholder per credential, for example <code>oa_cred_github_xxx</code>. The placeholder is what appears in prompts, code the agent writes, logs inside the sandbox and stored artefacts — all safe to keep. The gateway swaps placeholder → real token on the outbound request and real token → placeholder on the response, including in error bodies and redirects, which are common leak paths.</p>
+<h3>The Omnigent pattern (one concrete implementation)</h3>
+<p>Omnigent’s existing <code>credential_proxy</code> is an instance of this design and a good template for other platforms: sandboxed tools authenticate without the real secret entering the sandbox, because the egress proxy attaches it on the way out. Concretely:</p>
+<ul>
+<li>Register the broker as a <code>credential_proxy</code> source — a Unix socket for local runtimes, an mTLS service inside the VPC for BYOC and cloud runtimes.</li>
+<li>Set a short refresh interval (the existing pattern uses <code>refresh_interval_seconds: 300</code>, as for a gateway token): the trusted parent process reads and renews the credential; the proxy injects the current value; the agent only ever sees the placeholder.</li>
+<li>Apply the same shape on other platforms: on E2B / Vercel, the refresh-and-inject step lives in the host transform; on Cloudflare, in the Worker outbound handler; on Daytona / Modal, in the chained proxy. The contract is identical; the hook differs, and the adapter (Section 9) owns the difference.</li>
+</ul>
+<div class="warn"><b>Prohibited: <code>env_passthrough</code> for secrets.</b> Passing a real token through as an environment variable places it in <code>/proc/&lt;pid&gt;/environ</code>, readable by the agent and by anything it runs. Any platform configuration that does this for a credential in scope of this spec is non-conforming, regardless of sandbox strength.</div>
+</div>
+<div class="page">
+<h3 style="font-size:15pt;border-bottom:2.5pt solid #0e7c7b;padding-bottom:6pt;color:#0f2040;margin-top:0">10 (continued) &nbsp; Gateway hardening</h3>
+<h3>Gateway hardening</h3>
+<ul>
+<li>Terminates TLS for inspected egress; pins or validates downstream certificates; refuses destinations not named by policy (domain, and where feasible, path and method).</li>
+<li>Rate and volume limits per agent, per grant and per destination — a hijacked agent should hit a ceiling in minutes, and the ceiling breach is itself an audit and alert event.</li>
+<li>Strips inbound credential material: if a tool response contains a token-shaped value matching a known credential, it is redacted before reaching the agent.</li>
+<li>Runs as a separate workload with its own SPIFFE identity, minimal permissions (broker exchange only), and no access to the vault’s stored refresh tokens.</li>
+<li>Stateless and horizontally scalable; all state lives in the broker, policy cache and audit pipeline, so gateway replicas can be replaced freely (see HA, Section 12).</li>
+</ul>
+<h3>When a tool must hold a token</h3>
+<p>Some CLIs and SDKs cannot work through a proxy. Handle them as documented exceptions (Section 2): short-lived mint (5–15 minutes), scopes narrowed at mint, DPoP binding where supported (the pattern SharkAuth demonstrates — a stolen token is useless without the agent’s private key), mint logged, automatic revocation at session end, and the exception listed in the agent registry with its justification and review date.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>12</span></div>
+</div>
+
+<div class="page">
+<h2>11 &nbsp; Audit, revocation and observability</h2>
+<h3>Audit record</h3>
+<p>Every policy decision and token exchange writes one immutable record containing: timestamp; tenant; agent and session SPIFFE IDs; user <code>sub</code>; full <code>act</code> chain; grant ID and permission set; tool, method and destination; arguments (with secrets and personal data redacted by policy, but with enough retained to reconstruct intent); decision and, for step-ups, the approver; token audience and expiry (never the token); and outcome.</p>
+<ul>
+<li>Append-only and signed (hash-chained or written to a WORM store), so tampering is detectable.</li>
+<li>Exported to the enterprise SIEM in near-real time; retained to the tenant’s compliance schedule, not a default 15–30 days.</li>
+<li>Queryable by user (“what did agents do on my behalf this week?”), by agent, by grant and by destination. The user-facing view is a product feature, not an admin afterthought — it is how consent stays meaningful.</li>
+</ul>
+<h3>Real-time revocation</h3>
+<p>Token expiry is the backstop, not the mechanism. Revocation propagates as signals using the OpenID Shared Signals Framework (SSF) and Continuous Access Evaluation (CAEP):</p>
+<table>
+<tr><th>Trigger</th><th>Signal consumers</th><th>Effect</th></tr>
+<tr><td>User withdraws a grant</td><td>Broker, gateway, IdP</td><td>Next exchange fails; in-flight session loses that permission set</td></tr>
+<tr><td>Session ends or is killed</td><td>Broker, gateway, runtime adapter</td><td>Session tokens invalidated; runtime destroyed</td></tr>
+<tr><td>Agent suspended (incident)</td><td>All of the above + SPIRE</td><td>No new SVIDs, no mints, all sessions for the agent terminated</td></tr>
+<tr><td>Employee leaves / IdP risk event</td><td>Broker, gateway</td><td>All grants for the user suspended pending review</td></tr>
+<tr><td>Anomaly (volume, new destination, impossible pattern)</td><td>Policy engine</td><td>Step-up everything, or suspend, per tenant policy; alert raised</td></tr>
+</table>
+<p>Target: a revocation issued in the control plane is effective at the gateway within 10 seconds, measured and reported. Kill switches MUST exist per session, per agent, per grant and per user, and MUST be operable by security staff without engineering involvement.</p>
+<h3>Observability</h3>
+<p>OpenTelemetry traces span the full call — agent decision, gateway check, broker exchange, downstream call — with identity and grant as trace attributes (never token values). Metrics that matter: exchange latency, deny rate by reason, step-up rate and approval latency, revocation propagation time, and per-agent call volume against its baseline. A rising deny rate is usually the first visible sign of a prompt-injection campaign.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>13</span></div>
+</div>
+<div class="page">
+<h2>12 &nbsp; Enterprise control plane</h2>
+<h3>One control plane, many data planes</h3>
+<p>Policy, registry, broker administration and audit are central. Execution — gateway, broker data path and runtimes — runs in the customer’s own cloud, VPC or cluster (the BYOC model, of which Northflank BYOC is one deployment target). Secrets and downstream tokens never leave the tenant’s boundary; the central control plane holds metadata and policy, not plaintext credentials. This separation is what lets a regulated customer adopt the platform without moving their secrets into a vendor’s cloud.</p>
+<h3>Tenancy</h3>
+<ul>
+<li>Trust domain, SPIRE namespace, policy set, KMS key and audit partition per tenant. Tenant ID is present in every identity, token, grant and audit record, and is checked at every layer — not only at the API edge.</li>
+<li>Within a tenant, teams get workspaces with their own agent registries, grants and approval chains, administered by the team rather than by central IT for every change.</li>
+<li>Data residency: data plane region is a tenant setting; audit export respects it.</li>
+</ul>
+<h3>High availability</h3>
+<p>Broker, gateway, SPIRE server, policy engine and audit ingest MUST each run multi-replica with no single point of failure, and MUST degrade closed: if the policy engine or broker is unreachable, calls are denied, not allowed through unchecked. A single-replica deployment is a development configuration and MUST be labelled as such. Token minting latency budget: p95 under 300 ms added to a tool call, achieved by caching policy decisions for seconds (not minutes) and by co-locating the gateway and broker in the same boundary.</p>
+<h3>Governance</h3>
+<ul>
+<li><b>Agent lifecycle approvals:</b> new agent, new tool, new permission set and new destination class each require an owner and an approval, recorded in the registry.</li>
+<li><b>Access reviews:</b> periodic re-certification of grants, with unused grants surfaced for removal. Grants SHOULD carry a default expiry (for example 90 days) so silence means expiry, not permanence.</li>
+<li><b>Break-glass:</b> emergency suspension of any agent or tenant, and emergency read access to audit, under dual control and fully logged.</li>
+<li><b>Separation of duties:</b> policy authors cannot approve their own policies for production; KMS administrators cannot read broker plaintext; platform admins cannot alter audit records.</li>
+<li><b>Evidence for compliance:</b> the audit log, registry history and policy versions together produce the evidence pack for SOC 2, ISO 27001 and EU AI Act high-risk obligations (which AIMS notes apply from August 2026). Evidence should be exportable without engineering effort.</li>
+</ul>
+<h3>Directory and IdP integration</h3>
+<p>Human authentication and group membership come from the enterprise IdP (OIDC / SAML). IdP group membership SHOULD map to roles and to which permission sets a user may grant — for example, only members of a finance group can grant payment-related permission sets. Deprovisioning in the IdP MUST cascade to grants via CAEP (Section 11).</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>14</span></div>
+</div>
+
+<div class="page">
+<h2>13 &nbsp; Standards mapping</h2>
+<table>
+<tr><th>Concern</th><th>Standard / specification</th><th>Where used</th></tr>
+<tr><td>Workload identity</td><td>SPIFFE / SPIRE (CNCF)</td><td>Layer 1 — IDs, SVIDs, attestation</td></tr>
+<tr><td>Agent identity composition</td><td>AIMS, in IETF WIMSE</td><td>Overall layering, Section 4</td></tr>
+<tr><td>Proof of possession</td><td>WIMSE Proof Token, DPoP (RFC 9449)</td><td>Per-request binding, Sections 5, 10</td></tr>
+<tr><td>Delegation / exchange</td><td>OAuth 2.1, Token Exchange (RFC 8693), Resource Indicators (RFC 8707)</td><td>Layer 2 — <code>sub</code>/<code>act</code>, audience binding</td></tr>
+<tr><td>Unattended / enterprise authorisation</td><td>ID-JAG / enterprise-managed authorisation</td><td>Section 6 — absent-user flows</td></tr>
+<tr><td>Tool protocol</td><td>MCP authorisation profile (OAuth 2.1, PKCE, resource indicators)</td><td>Sections 6, 7 — MCP gateway</td></tr>
+<tr><td>Policy decision interface</td><td>AuthZEN (OpenID)</td><td>Layer 4 — PDP/PEP separation</td></tr>
+<tr><td>Policy language</td><td>OPA / Rego, Cedar</td><td>Layer 4 — decision logic</td></tr>
+<tr><td>Revocation signals</td><td>Shared Signals Framework, CAEP, RISC</td><td>Layer 6 — real-time propagation</td></tr>
+<tr><td>Observability</td><td>OpenTelemetry</td><td>Layer 6 — traces and metrics</td></tr>
+<tr><td>Agent-to-agent</td><td>A2A, signed Agent Cards</td><td>Sections 7, 10 — A2A gateway</td></tr>
+</table>
+<p>Where a standard is still maturing (AIMS / WIMSE in particular), implementations SHOULD isolate it behind an interface — token formats and proof mechanisms are the most likely parts of this architecture to change, and they should be replaceable without touching policy or grants.</p>
+</div>
+<div class="page">
+<h2>14 &nbsp; Component selection: build vs buy</h2>
+<table>
+<tr><th>Layer</th><th>Recommendation</th><th>Rationale</th></tr>
+<tr><td>Workload identity</td><td><b>Adopt SPIRE.</b> Do not build.</td><td>Attestation across runtimes is deep, unglamorous work that already exists.</td></tr>
+<tr><td>User OAuth broker</td><td><b>Adopt Zalando Agentic Identity Broker</b> for grant semantics. A broad-coverage vault (for example Nango) is a non-core alternative for SaaS breadth (1,000+ APIs) at the edge only — never a substitute for the delegation broker in the core path (see the Section 4A correction).</td><td>Zalando models per-agent consent and RFC 8693 exchange correctly, but is not a general secrets store and needs your own gateway rules and a trusted authenticating proxy. A broad-coverage vault is a vault + proxy, not a consent broker: where its audit sits behind a paid tier, sessions are long-lived, or a proxy mode bypasses tool allow-lists, it fails Principle P10 and Section 8A for the core path, however useful its provider breadth is at the edge.</td></tr>
+<tr><td>Machine secrets</td><td><b>Adopt Infisical (MIT core, self-hosted) or OpenBao (MPL 2.0).</b> Build only the SecretProvider interface (Section 8A).</td><td>Dynamic leases, rotation and bulk revocation are solved problems — in the free releases. No enterprise edition of any vault is required, and none may be in the core path (Principle P10).</td></tr>
+<tr><td>Policy engine</td><td><b>Adopt OPA or Cedar.</b> Build the policy library.</td><td>The engine is commodity; your policies encode your risk appetite and are your real IP.</td></tr>
+<tr><td>Gateway</td><td><b>Build (thin) on an existing proxy / MCP gateway</b> — for example agentgateway-class infrastructure.</td><td>This is where the layers meet and where your differentiation lives. Keep it small; push everything possible into the PDP and broker.</td></tr>
+<tr><td>Runtime</td><td><b>Buy / adopt per estate</b> via the adapter: Omnibox locally; SPACE- or CubeSandbox-pattern microVMs, or a managed provider (E2B, Vercel, Cloudflare), for fleets.</td><td>Isolation engineering is not where to spend novelty budget.</td></tr>
+<tr><td>Audit</td><td><b>Build the record schema; adopt storage</b> (WORM object store + SIEM).</td><td>The schema is product-specific; durable signed storage is not.</td></tr>
+</table>
+<p><b>Explicitly not recommended</b> as the enterprise core: local single-user credential daemons (credsd, fnox) — right tool for a workstation, wrong trust model for a fleet; any secrets backend that withholds audit, rotation, dynamic secrets or revocation behind an enterprise or paid tier as the core store; and any design that stores one long-lived token per integration and injects it into the sandbox at start.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>15</span></div>
+</div>
+<div class="page">
+<h2>15 &nbsp; Phased rollout</h2>
+<table>
+<tr><th style="width:18%">Phase</th><th style="width:42%">Deliver</th><th>Exit criteria</th></tr>
+<tr><td><b>0 — Local proof</b><br>3–6 weeks</td><td>Local OS runtime adapter; SPIRE in single-node mode; broker with 3–5 priority integrations; gateway with placeholder injection; audit to local store.</td><td>Red-team exercise: an agent instructed to exfiltrate its GitHub credential fails; audit reconstructs every call.</td></tr>
+<tr><td><b>1 — Team / BYOC</b></td><td>Data plane in the customer cluster (Northflank BYOC or equivalent Kubernetes); multi-replica broker, gateway and SPIRE; OPA policy with step-up approvals; second runtime adapter (one cloud microVM provider).</td><td>Portability test (Section 9) passes across both adapters; revocation effective in under 10 s; HA failover test passes with fail-closed behaviour.</td></tr>
+<tr><td><b>2 — Enterprise</b></td><td>Multi-tenancy with per-tenant KMS; IdP group-to-permission mapping; SSF/CAEP integration with the IdP; SIEM export; access reviews; additional adapters (Daytona, Modal, Vercel, Cloudflare, Microsandbox) by demand.</td><td>SOC 2 evidence pack produced from the system itself; tenant isolation penetration test passes.</td></tr>
+<tr><td><b>3 — Scale and federation</b></td><td>A2A gateway with signed Agent Cards; cross-organisation delegation; anomaly-driven policy; delegation depth and chain analytics.</td><td>Sub-agent chain fully auditable end-to-end in a multi-agent workflow.</td></tr>
+</table>
+<p>Each phase is independently useful and independently secure — Phase 0 is not a prototype that skips revocation or audit, it is the full architecture at small scale. Cutting Layer 6 to “add it later” is the most common way programmes like this fail, because retrofitting audit into a gateway that was not built to emit it is a rewrite.</p>
+<h2>16 &nbsp; Risks and open decisions</h2>
+<ul>
+<li><b>Standards maturity.</b> AIMS / WIMSE are still consolidating. Mitigation: interface isolation (Section 13) and standard token formats only.</li>
+<li><b>Broker breadth vs rigour.</b> Zalando-class brokers model consent well but cover fewer SaaS APIs; Nango-class vaults cover many APIs with weaker delegation semantics. Decision needed per integration tier — a hybrid (broker for sensitive, vault for long-tail) is acceptable if both feed the same gateway and audit, and only where the vault’s audit, rotation, dynamic-secret and revocation controls are available without a paid tier (Principle P10); a paywalled vault is not acceptable even for the long tail in the core path.</li>
+<li><b>Provider capability drift.</b> Sandbox providers change egress and injection features frequently. The adapter capability profile must be re-verified on provider upgrades; pin provider versions where possible.</li>
+<li><b>Approval fatigue.</b> If step-ups are too frequent, approvers rubber-stamp. Tune by action class, batch genuinely identical low-risk calls, and measure approval latency and overturn rate.</li>
+<li><b>Latency.</b> Per-call policy + exchange adds latency to every tool call. Budgets are set in Section 12; if they cannot be met, narrow the policy inputs before considering per-session caching, which weakens the core guarantee.</li>
+<li><b>Non-HTTP tools.</b> CLIs and SDKs that cannot be proxied remain exceptions. Track their count as a security metric; the goal is for it to fall as providers adopt proxy-friendly auth.</li>
+<li><b>Open decision — default grant expiry and delegation depth</b> per tenant, and which action classes require a second approver. These are risk-appetite choices for the adopting organisation, not engineering defaults to inherit silently.</li>
+</ul>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>16</span></div>
+</div>
+
+
+<div class="page">
+<h2>18 &nbsp; Open source project: a real project, not a spec with a repo</h2>
+<p>This architecture is specified as the basis for an open source project — working name <b>Agent Identity Stack (AIS)</b> — that an enterprise can adopt, audit and contribute to without betting on a single vendor. The specification in Sections 1-17 is the project's design document; this section and Sections 19-20 are its project charter.</p>
+<h3>Licence and intellectual property</h3>
+<ul>
+<li><b>Code: Apache License 2.0</b> — permissive, with an explicit patent grant. Enterprises can use, modify and embed it commercially, including in closed products, without copyleft obligations on their own code.</li>
+<li><b>Documentation and spec: CC BY 4.0.</b> Contributions under a Developer Certificate of Origin (DCO) sign-off, not a CLA that assigns rights to one company — the same lesson as the DCO rework in Section 14's history: sign-off in every commit message, checked in CI.</li>
+<li><b>Trademark separate from code:</b> the project name and conformance mark are held by the neutral governance body (below). Anyone may fork the code; only implementations passing the conformance suite may use the "AIS Conformant" mark.</li>
+<li>No open-core trap in the charter: identity, delegation, broker interface, policy interface, gateway, adapters and audit schema are all in the Apache 2.0 core. Commercial offerings may add hosting, support and management UI — they may not withhold a security control from the core.</li>
+</ul>
+<h3>Repository and project layout (what a reviewer should find on day one)</h3>
+<pre>README.md            quickstart, architecture diagram, conformance status
+LICENSE              Apache 2.0          NOTICE / THIRD_PARTY.md
+CONTRIBUTING.md      dev setup, DCO, review rules, adapter how-to
+SECURITY.md          private disclosure, supported versions, response SLA
+CODE_OF_CONDUCT.md   Contributor Covenant, enforcement contact
+GOVERNANCE.md        roles, voting, TSC, maintainer ladder (next page)
+CHANGELOG.md         per release, migration notes
+spec/                this architecture, versioned with the code
+rfcs/  adrs/         accepted and rejected decisions, with rationale
+conformance/         provider conformance suite (Section 19)
+reference/           gateway, broker shim, SPIRE config, OPA library
+adapters/            one folder per sandbox provider, capability profile each
+examples/            Omnigent + Northflank BYOC, local, E2B — runnable</pre>
+<h3>Reference implementations, not just interfaces</h3>
+<p>Three runnable references ship with the project: (1) <b>local</b> — Omnibox-style OS sandbox + local broker over Unix socket; (2) <b>BYOC</b> — Omnigent on Northflank, using Northflank egress as in Section 4A, broker and gateway as services in the customer cluster; (3) <b>cloud microVM</b> — one E2B-compatible runtime. Each is a deployment a reviewer can run, break and compare — evidence over assertion, in code as in pull requests.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>18</span></div>
+</div>
+<div class="page">
+<h2>18 (continued) &nbsp; Governance, maintainers and decisions</h2>
+<h3>CNCF-style governance</h3>
+<ul>
+<li><b>Neutral home:</b> the project is intended for donation to a foundation (CNCF Sandbox entry path, or Linux Foundation) with a Technical Steering Committee (TSC) drawn from at least three organisations. No single company may hold a majority of TSC or maintainer seats — written into GOVERNANCE.md, not left to goodwill.</li>
+<li><b>Maintainer ladder:</b> Contributor → Reviewer → Maintainer → TSC, earned by sustained, reviewed contributions, listed publicly in a MAINTAINERS file. Maintainers own a component (identity, broker, gateway, an adapter); at least two maintainers from different organisations must approve a security-sensitive change.</li>
+<li><b>Public by default:</b> roadmap, TSC minutes, release planning and security-advisory history (after embargo) are public. Private channels are for vulnerability disclosure and codes of conduct reports only.</li>
+</ul>
+<h3>How decisions are made: RFCs and ADRs</h3>
+<table>
+<tr><th style="width:20%">Mechanism</th><th>Used for</th><th>Process</th></tr>
+<tr><td><b>RFC</b></td><td>New layer contract, token format, adapter capability, breaking change</td><td>Proposal in <code>rfcs/</code> → public comment (min. 14 days) → TSC / maintainer consensus → accepted RFC becomes spec text. Rejected RFCs stay in the repo with reasons.</td></tr>
+<tr><td><b>ADR</b></td><td>Implementation choices inside a contract (library, storage, language)</td><td>Short record in <code>adrs/</code>: context, decision, consequences. Reversible by a new ADR that supersedes it.</td></tr>
+<tr><td><b>Regular PR</b></td><td>Bug fixes, adapter updates, docs, tests</td><td>DCO sign-off, CI + conformance where relevant, one maintainer approval (two for security-sensitive paths), working evidence for behaviour changes.</td></tr>
+</table>
+<h3>SECURITY.md — the commitments</h3>
+<p>Supported versions listed explicitly; vulnerabilities reported privately to a named security list (never a public issue); acknowledgement within 3 business days, triage and fix timeline published in the advisory; coordinated disclosure with CVE assignment; embargo list for downstream distributors and enterprise adopters under NDA-free, sign-up terms. A project that asks enterprises to trust it with credentials must be exemplary here.</p>
+<h3>Public roadmap</h3>
+<p>Rolling 12-month roadmap in the open, in three horizons: <b>Now</b> (in release), <b>Next</b> (accepted RFCs), <b>Exploring</b> (open RFCs, no commitment). Roadmap items link to RFCs and issues — a company evaluating the project can see not only what exists, but what was decided against, and why.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>19</span></div>
+</div>
+<div class="page">
+<h2>19 &nbsp; Releases you can verify, and a conformance suite you can run</h2>
+<h3>Versioning and support</h3>
+<ul>
+<li><b>Semantic versioning</b> for code and for each adapter / contract separately: a sandbox adapter can reach 2.x without forcing a gateway upgrade, provided the contract version it implements is stated in its capability profile.</li>
+<li><b>Release cadence:</b> minor releases roughly monthly; <b>Long-Term Support (LTS)</b> line every 12 months, supported with security fixes for 24 months. Enterprise adopters pin to LTS; the project does not force upgrades to receive a security fix.</li>
+<li><b>Deprecation policy:</b> a contract or API is deprecated for at least two minor releases (and one LTS) with migration notes before removal.</li>
+</ul>
+<h3>Signed, reproducible, auditable releases</h3>
+<table>
+<tr><th> Artefact</th><th>Requirement</th></tr>
+<tr><td>Binaries / images</td><td>Signed (Sigstore / cosign, keyless or KMS-backed); signature verified in the install docs and in the Helm / operator install path</td></tr>
+<tr><td>Provenance</td><td>SLSA provenance attestation (target SLSA Build Level 3) linking the artefact to source commit and build workflow</td></tr>
+<tr><td>SBOM</td><td>SPDX or CycloneDX SBOM published with every release, including transitive dependencies</td></tr>
+<tr><td>Source</td><td>Tagged release in the public repo is the exact source of the artefacts; reproducible-build check in CI</td></tr>
+<tr><td>Advisories</td><td>Every security fix ships with an advisory, affected versions, and whether the conformance mark is affected</td></tr>
+</table>
+<h3>Conformance test suite for providers</h3>
+<p>The suite in <code>conformance/</code> is the project's enforcement mechanism — and the enterprise's evaluation tool. Any adapter, broker or gateway claiming conformance runs the same public tests:</p>
+<ol>
+<li>Egress bypass attempts (direct IP, DNS, IPv6, proxy-unset) must fail.</li>
+<li>Secret scan of the sandbox (env, filesystem, logs, output history) must find no real credential.</li>
+<li>Destroy, resume-re-attest, and cross-session / cross-tenant isolation tests must pass.</li>
+<li>Grant revocation must take effect within the stated target (10 s) in the test harness.</li>
+<li>Audit records produced must validate against the published schema.</li>
+</ol>
+<p>Results are published per provider and per version. A provider that fails is listed as failing — the suite is run by CI, not self-certified by marketing.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>20</span></div>
+</div>
+<div class="page">
+<h2>20 &nbsp; Enterprise adoption: evaluate, deploy, and be able to leave</h2>
+<h3>Evaluation checklist — ask these before any pilot</h3>
+<table>
+<tr><th style="width:26%">Area</th><th>What "good" looks like</th></tr>
+<tr><td><b>Identity &amp; access</b></td><td>SSO via OIDC / SAML to your IdP; SCIM provisioning / deprovisioning that cascades to grants (Section 11); IdP groups map to roles and grantable permission sets</td></tr>
+<tr><td><b>Audit &amp; compliance</b></td><td>Section 11 audit schema, SIEM export, retention you control; evidence pack for SOC 2 / ISO 27001 produced from the system, not by hand</td></tr>
+<tr><td><b>Data residency &amp; keys</b></td><td>Data plane in your region / VPC; per-tenant KMS / HSM keys you control; secrets never leave your boundary in BYOC mode</td></tr>
+<tr><td><b>Deployment</b></td><td>BYOC and fully air-gapped installs documented and tested: signed images + SBOM work offline, no phone-home, licence check (if any) does not block an air-gapped run</td></tr>
+<tr><td><b>HA &amp; scale</b></td><td>Multi-replica broker, gateway, identity and policy (Section 12); fail-closed on dependency loss; published latency budget</td></tr>
+<tr><td><b>Support</b></td><td>Named support tiers with response SLAs, security-fix SLA aligned to SECURITY.md, LTS window (Section 19) — from the foundation's commercial ecosystem or a vendor, not only from the core maintainers</td></tr>
+</table>
+<h3>Adoption path that de-risks the decision</h3>
+<ol>
+<li><b>Evaluate in the open (2-4 weeks):</b> run a reference implementation, run the conformance suite against your chosen sandbox (e.g. Northflank BYOC), read the accepted <i>and rejected</i> RFCs for your risk areas.</li>
+<li><b>Pilot in parts (Section 4A):</b> adopt broker + gateway on one team, keep your egress proxy and IdP. Measure deny rate, step-up latency, revocation time.</li>
+<li><b>Production on LTS:</b> pin to LTS, per-tenant keys, SIEM export on, access reviews scheduled. Add providers via adapters as demand appears.</li>
+<li><b>Contribute or sponsor:</b> an adapter, a conformance case, or maintainer time — influence through the RFC process, not a private fork.</li>
+</ol>
+<h3>No vendor lock-in — by construction, and testable</h3>
+<ul>
+<li><b>Standards, not proprietary formats:</b> SPIFFE IDs, OAuth grants, OPA/Cedar policy (exportable), audit schema (published) and adapter contracts are all portable. Your grants, policies and audit history export in documented formats.</li>
+<li><b>Exit test, written into adoption:</b> before production, rehearse moving one agent from one runtime adapter to another, and exporting grants + audit, with no vendor assistance. If the exit test fails, adoption pauses — this is an acceptance criterion (Section 24), not a hope.</li>
+<li><b>Fork right is real:</b> Apache 2.0 + DCO + foundation-held trademark means a community can continue the code if any steward fails; only the conformance <i>mark</i> requires passing the suite.</li>
+</ul>
+<div class="callout"><b>For procurement, in one line:</b> Apache 2.0 code, foundation governance, signed LTS releases with SBOM and SLSA provenance, a public conformance suite, BYOC / air-gapped deployment, and a rehearsed exit — that is the package that lets legal, security and platform sign the same document.</div>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>21</span></div>
+</div>
+
+
+<div class="page">
+<h2>21 &nbsp; Implementation requirements: deployment</h2>
+<p>Sections 18-20 describe the project. Sections 21-23 are <b>build requirements</b> — the implementation that follows this spec MUST deliver them, and they are testable under Section 24. A design that is secure on paper but cannot be self-hosted, operated, or used by a non-engineer does not meet this spec.</p>
+<h3>Self-hosted first</h3>
+<table>
+<tr><th style="width:24%">Mode</th><th>Requirement</th></tr>
+<tr><td><b>Docker (single host)</b></td><td>One <code>docker compose</code> (or equivalent) brings up control plane, gateway, broker shim, policy engine and audit store for evaluation and small teams. Secrets for the stack itself come from env / file mounts documented in the quickstart — never hard-coded, never default passwords in production mode.</td></tr>
+<tr><td><b>Kubernetes (Helm)</b></td><td>Published Helm chart (and an operator MAY follow) for production: separate values for control plane vs data plane, resource limits, PodDisruptionBudgets, ingress / TLS, external Postgres and object store options, and upgrade / rollback tested in CI. Chart is signed and versioned with the release (Section 19).</td></tr>
+<tr><td><b>BYOC</b></td><td>Data plane (gateway, broker data path, runtime adapters) installs into the customer's cloud / VPC / cluster — reference: Northflank BYOC — while the control plane may be self-hosted by the customer or run centrally. No secret or downstream token leaves the customer boundary in BYOC mode (Section 12).</td></tr>
+<tr><td><b>Air-gapped</b></td><td>Full install and upgrade from a signed offline bundle: images, Helm chart, SBOM and provenance verify offline; no phone-home, no external licence check, no telemetry by default. IdP, KMS and SIEM integrations must all have on-premises / in-boundary endpoints in this mode.</td></tr>
+<tr><td><b>Managed (optional)</b></td><td>A hosted offering MAY exist, built from the same artefacts. It MUST NOT have features, security controls or adapters absent from the self-hosted release.</td></tr>
+</table>
+<h3>Operational requirements</h3>
+<ul>
+<li><b>Configuration as code + UI:</b> every configuration settable in the UI (Section 22) is also settable via API / declarative file, and exportable — so a deployment is reproducible and reviewable in Git.</li>
+<li><b>Backup and restore:</b> grants, policies, registry, audit configuration and encrypted vault data back up and restore as one documented procedure; restore is tested in the release process. KMS keys are the customer's responsibility and the restore runbook says so plainly.</li>
+<li><b>Upgrades:</b> database and contract migrations run automatically on upgrade, with a pre-upgrade check that fails closed and a documented rollback. LTS-to-LTS upgrade path is a conformance test.</li>
+<li><b>Observability of the platform itself:</b> health, readiness, metrics and structured logs for every component (separate from agent audit, Section 11), with OpenTelemetry traces and alert hooks for broker / PDP failure — which must fail closed, never open.</li>
+<li><b>Resource footprint stated:</b> minimum sizing for evaluation, team and enterprise profiles is published, so a platform team can plan without a sales call.</li>
+</ul>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>22</span></div>
+</div>
+<div class="page">
+<h2>22 &nbsp; Implementation requirements: API and UI</h2>
+<p>There are two audiences, and they must not share one undifferentiated console. Platform controls keep the system safe; user controls keep consent meaningful. Both run over the same API.</p>
+<h3>API (normative for the build)</h3>
+<ul>
+<li><b>REST API, versioned</b> (<code>/v1/...</code>), OpenAPI 3.1 document published with the release and generated from the implementation — the same discipline as regenerating <code>openapi.json</code> on every API change, in CI, so docs cannot drift.</li>
+<li>Resources: tenants, teams / workspaces, users, agents, tools, grants, permission sets, policies, runtime adapters, sessions, audit queries, revocations. Broker exchange API is in Section 8 and is gateway-only; the public API never returns a credential or refresh token.</li>
+<li><b>Auth:</b> API callers authenticate via the IdP (OIDC) or a scoped, short-lived API token tied to a service identity (SPIFFE where applicable). Every API call is authorised by the same RBAC model as the UI (Section 23) and written to audit.</li>
+<li>Idempotency keys on creates, cursor pagination, structured errors, rate limits, and a <b>CLI and Terraform / declarative provider</b> (at minimum a CLI in the core repo) built on the same API — no private admin endpoints.</li>
+</ul>
+<div class="grid2">
+<div class="card"><b>Platform controls — Admin / SecOps</b><br>
+• Tenants and teams: create, suspend, off-board (crypto-shred)<br>
+• Agent &amp; tool registries: approve, pin versions, retire<br>
+• Policies: author, test against recorded cases, stage, publish, roll back<br>
+• Runtime adapters &amp; providers: register, view capability profiles and conformance results<br>
+• Audit: search by user / agent / grant / destination, export to SIEM<br>
+• Revocation centre: kill switch per session, agent, grant, user, team — one action, timed, with effect shown<br>
+• IdP, KMS, SIEM configuration; access reviews; break-glass (dual control)</div>
+<div class="card"><b>User controls — every user, self-service</b><br>
+• <b>My grants:</b> what I have delegated, to which agent, in plain language — and revoke any grant in one click<br>
+• <b>My consents:</b> pending and past consent requests, with the exact permission set and expiry<br>
+• <b>Connected accounts:</b> which providers I connected (Google, GitHub, Slack, etc.), when, and disconnect (cuts all dependent grants)<br>
+• <b>Per-agent permissions:</b> for each agent acting for me — allowed tools, destinations, limits — narrower than the team maximum, never broader<br>
+• <b>My activity:</b> "what did agents do on my behalf?" — the user view of the audit log (Section 11)<br>
+• Approval inbox: step-up requests (Section 7) with full context and approve / deny</div>
+</div>
+<p>UI requirements: role-aware (a user never sees admin controls they cannot use), accessible (WCAG 2.2 AA target), fully usable without the CLI, and honest about state — a revocation shows "effective at gateway at [time]", not just "saved". Empty, loading and error states are designed, not left as spinners.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>23</span></div>
+</div>
+<div class="page">
+<h2>23 &nbsp; Implementation requirements: IdP and team multi-tenancy</h2>
+<h3>Identity provider integration</h3>
+<table>
+<tr><th style="width:22%">Requirement</th><th>Detail</th></tr>
+<tr><td><b>Protocols</b></td><td>OIDC (preferred) and SAML 2.0 for human sign-in; OAuth 2.1 for delegation (Section 6). No local password store as the primary identity source.</td></tr>
+<tr><td><b>Named IdPs tested</b></td><td>Microsoft Entra ID, Okta, and Google Workspace are conformance-tested integrations — setup guides, claim mappings and SCIM profiles for each. Other OIDC / SAML IdPs MUST work via standard configuration.</td></tr>
+<tr><td><b>Provisioning</b></td><td>SCIM 2.0 for users and groups; just-in-time provisioning MAY be enabled per tenant. Deprovisioning or group removal cascades: sessions end, grants suspend, via CAEP (Section 11).</td></tr>
+<tr><td><b>Groups → roles</b></td><td>IdP groups map to tenant / team roles and to which permission sets a user may grant (e.g. only Finance group members can grant payment sets). Mapping is configured in the UI / API, versioned, and audited.</td></tr>
+<tr><td><b>MFA / risk</b></td><td>Step-up for high-impact approvals honours the IdP's MFA / risk signals; the platform does not invent its own MFA.</td></tr>
+</table>
+<h3>Multi-tenancy with teams</h3>
+<ul>
+<li><b>Tenant</b> is the isolation boundary: trust domain, policy namespace, KMS key, vault partition and audit partition per tenant (Section 12). <b>Team / workspace</b> is the collaboration boundary inside a tenant.</li>
+<li><b>Team workspaces:</b> each team has its own registry view, grants, approval chains, quotas and audit view. Team admins manage routine changes without central IT; tenant admins set ceilings teams cannot exceed.</li>
+<li><b>Per-team secrets isolation:</b> team-scoped credentials and grants are encrypted under a team data key wrapped by the tenant KMS key. One team's broker exchanges cannot mint another team's credentials — isolation is cryptographic, not only a <code>WHERE team_id =</code> check.</li>
+<li><b>Per-team policy:</b> tenant policy is the floor; team policy can only narrow — tighter allow-lists, lower limits, extra approvers. Effective policy = tenant ∩ team ∩ grant ∩ agent capability, logged as such.</li>
+</ul>
+<table>
+<tr><th>Role</th><th>Scope</th><th>Can</th><th>Cannot</th></tr>
+<tr><td>Tenant Admin</td><td>Tenant</td><td>Teams, IdP / KMS / SIEM config, tenant policy, break-glass with dual control</td><td>Read plaintext secrets; alter audit</td></tr>
+<tr><td>SecOps</td><td>Tenant (read + revoke)</td><td>Audit search, revocation centre, suspend agent / user</td><td>Author policy for production alone; grant themselves access</td></tr>
+<tr><td>Team Admin</td><td>One team</td><td>Team registry, team policy (narrowing), team approvals, team members via IdP groups</td><td>Weaken tenant policy; see another team's grants or secrets</td></tr>
+<tr><td>Agent Owner</td><td>Own agents</td><td>Register / update own agents, request permission sets</td><td>Approve own agent's high-impact actions</td></tr>
+<tr><td>User</td><td>Self</td><td>Own grants, consents, connected accounts, approvals (Section 22)</td><td>See or act on another user's grants</td></tr>
+<tr><td>Auditor (read-only)</td><td>Tenant / team</td><td>Audit, registry and policy history, export evidence</td><td>Change anything; read plaintext secrets</td></tr>
+</table>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>24</span></div>
+</div>
+
+<div class="page">
+<h2>24 &nbsp; Acceptance criteria</h2>
+<p>An implementation conforms when all of the following are demonstrably true — by test or audit evidence, not by assertion.</p>
+<h3>Identity and delegation</h3>
+<ul>
+<li>Every session presents an attested SPIFFE identity; an unattested workload cannot reach the gateway.</li>
+<li>Every downstream call carries <code>sub</code>, <code>act</code> chain and a single-audience token with TTL of 15 minutes or less.</li>
+<li>A sub-agent cannot obtain a token broader than its parent’s, demonstrated by test.</li>
+</ul>
+<h3>Credentials</h3>
+<ul>
+<li>No real credential is present in any sandbox: verified by scanning env, filesystem and agent-visible logs across all adapters.</li>
+<li>No configuration path uses environment pass-through for a secret.</li>
+<li>Refresh tokens exist only inside the broker boundary, envelope-encrypted under a per-tenant KMS key.</li>
+<li>Vault access goes through the SecretProvider interface (Section 8A) as the broker workload; direct reads from a sandbox, gateway or agent are refused and audited. Dynamic secrets: TTL 60 minutes or less.</li>
+<li>No enterprise or paid licence is required for any security control in the deployed stack (Section 8A).</li>
+</ul>
+<h3>Policy and gateway</h3>
+<ul>
+<li>Direct egress from a sandbox, bypassing the gateway, fails on every adapter in use.</li>
+<li>A denied call and a step-up call each produce a complete audit record; high-impact actions require approval by default.</li>
+<li>An unregistered tool, or a tool whose description hash has changed, is refused.</li>
+</ul>
+<h3>Revocation and audit</h3>
+<ul>
+<li>Withdrawing a grant blocks its next use within 10 seconds; killing an agent terminates all its sessions.</li>
+<li>A reviewer can reconstruct, from audit alone, the full authorisation chain behind any downstream action.</li>
+<li>Audit records are tamper-evident and exported to the tenant’s SIEM.</li>
+</ul>
+<h3>Enterprise</h3>
+<ul>
+<li>Broker, gateway, identity and policy components survive the loss of any single replica and fail closed while degraded.</li>
+<li>Tenant isolation holds under test: no cross-tenant identity, grant, secret or audit access.</li>
+<li>The same agent, grant and policy yield the same decisions on at least two different runtime adapters.</li>
+<li>A substituted component (for example Northflank egress) passes the same conformance tests as the component it replaces, with its capability profile recorded.</li>
+<li>Adding a new sandbox provider required only a new adapter — no change to identity, policy, broker or audit.</li>
+</ul>
+<h3>Open source and enterprise readiness</h3>
+<ul>
+<li>The deployed release verifies: signature, SLSA provenance and SBOM all check against the public release.</li>
+<li>SSO, SCIM deprovisioning, SIEM export and per-tenant KMS are demonstrated in the adopter's own environment, including BYOC / air-gapped mode where claimed.</li>
+<li>The exit test passes: grants, policies and audit export in documented formats, and one agent moves to a different adapter without vendor assistance.</li>
+</ul>
+</div>
+<div class="page">
+<h3 style="font-size:15pt;border-bottom:2.5pt solid #0e7c7b;padding-bottom:6pt;color:#0f2040;margin-top:0">24 (continued) &nbsp; Implementation and readiness</h3>
+<h3>Implementation (Sections 21-23)</h3>
+<ul>
+<li>Self-hosted install works in all claimed modes — Docker evaluation, Helm production, BYOC data plane, and air-gapped from the signed offline bundle — using only published artefacts.</li>
+<li>The published OpenAPI document matches the deployed API (generated in CI); UI, CLI and API expose the same controls with the same RBAC.</li>
+<li>A SecOps user can revoke per session / agent / grant / user / team from the UI and see when it took effect; a user can view and revoke their own grants and see their agent activity, without filing a ticket.</li>
+<li>Entra ID, Okta and Google Workspace sign-in, group-to-role mapping and SCIM deprovisioning are each demonstrated; deprovisioning suspends grants.</li>
+<li>Team isolation holds under test: no cross-team grant, secret, policy-weakening or audit access, and per-team policy can narrow but never weaken tenant policy.</li>
+</ul>
+<div class="dark"><h3>The one-sentence version</h3><p>Give the agent its own attested identity, let a person delegate a named and revocable slice of their authority, keep every real secret outside the sandbox and inject it at a policy-checking gateway, run the agent in a replaceable isolated runtime, and record and be able to revoke everything — on any sandbox provider, in the customer’s own boundary.</p></div>
+<p class="small">End of specification. Open decisions are listed in Section 16. Provider notes (Section 9) and conformance results (Section 19) should be re-verified against current provider documentation at implementation time.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>17</span></div>
+</div>
+
+<div class="page">
+<h2>25 &nbsp; Reference implementation status — v1.0</h2>
+<p>This section records what the reference implementation — the Agentic Identity Platform (Go, Apache 2.0) — has built against this spec, at version 1.0.0, as of 5 December 2026. It is a status record, not a conformance claim: the acceptance criteria in Section 24 remain the test, and anything listed as stubbed on the next page is not conforming until it is built and tested. The v0.4a–v1.0 branches were developed in parallel from a common base, so test counts are per branch, not a merged total; merging them in order takes the highest version (v0.4b 0.4.1, v0.4d 0.4.2, v0.4e 0.4.3, v0.5 0.5.0, v0.5b 0.5.1, v1.0 1.0.0). GitHub main is v0.4.0 (OpenTelemetry); the later branches are local and unpushed at the time of writing.</p>
+<table>
+<tr><th style="width:20%">Area (spec)</th><th style="width:42%">Built</th><th style="width:10%">Version</th><th>Evidence</th></tr>
+<tr><td>Step-up approvals (§7)</td><td>Pending-approval workflow: 202 step-up response, one approver for write / send, two distinct approvers for critical (delete) actions, no self-approval, single-use resume</td><td>v0.4a</td><td>179 top-level tests, <code>go test -race</code> green</td></tr>
+<tr><td>Rate limiting + sender constraint (§5, §10)</td><td>Per-agent / grant / destination token buckets, 429 + <code>Retry-After</code>; DPoP (RFC 9449, Ed25519) proof tokens, replay-checked</td><td>v0.4b</td><td>221 tests</td></tr>
+<tr><td>Signed audit + SIEM (§11)</td><td>SHA-256 hash-chained append-only audit, verify endpoint, retention anchors, file / webhook SIEM export</td><td>v0.4c</td><td>195 tests; 7 tamper cases all fail verification</td></tr>
+<tr><td>Real SPIRE + SSF / CAEP (§5, §11)</td><td>go-spiffe gRPC Workload API client, SVID rotation cache; signed SETs, <code>/v1/signals/latency</code> against the 10 s target</td><td>v0.4d</td><td>197 tests; in-process propagation 68 µs</td></tr>
+<tr><td>Sub-agent chain + keys (§6, §8A)</td><td>Broker-verified <code>act_chain</code>, permission intersection, per-tenant depth (default 3, 1–10); per-team DEK, master-key rotation, crypto-shredding</td><td>v0.4e</td><td>199 tests</td></tr>
+<tr><td>Live adapter + conformance (§9, §19)</td><td>Docker adapter (Engine API, <code>NetworkMode: none</code>, placeholder injection); conformance suite (bypass, secret-scan, destroy, cross-tenant); live Postgres 16 conformance</td><td>v0.5</td><td>190 tests</td></tr>
+<tr><td>Tool registry + MCP / A2A (§7, §10)</td><td>SHA-256 description hash verified before the PDP; Ed25519 signed Agent Cards; <code>/mcp</code> and <code>/a2a</code> through the same gateway path, no bypass</td><td>v0.5b</td><td>191 tests</td></tr>
+<tr><td>HA, TLS, API completeness (§12, §22)</td><td>Advisory-locked audit appends, Helm PDB / probes / ingress, in-process TLS (min 1.2), per-team policy (narrowing only), team quotas, Idempotency-Key replay, cursor pagination, <code>aip</code> CLI, CHANGELOG / MAINTAINERS</td><td>v1.0</td><td>206 tests; TLS handshake smoke-tested live</td></tr>
+<tr><td>Observability (§11)</td><td>OpenTelemetry traces, metrics and structured logs, with a redaction denylist (no token values in spans)</td><td>v0.4.0</td><td>162 tests</td></tr>
+<tr><td>Live demo</td><td>Railway Hobby deployment, demo login only, ephemeral data: <code>agentic-identity-platform-production.up.railway.app</code>, <code>/healthz</code> ok</td><td>v0.4.0</td><td>Verified live 5 Dec 2026</td></tr>
+</table>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>18</span></div>
+</div>
+<div class="page">
+<h3 style="font-size:15pt;border-bottom:2.5pt solid #0e7c7b;padding-bottom:6pt;color:#0f2040;margin-top:0">25 (continued) &nbsp; Still stubbed — honestly</h3>
+<p>Each item below is a known gap against Sections 21–24. None of them is claimed as done anywhere in this document.</p>
+<ul>
+<li><b>No cloud-provider adapter is live.</b> E2B, Daytona, Modal, Vercel, Cloudflare, Microsandbox and Northflank adapters are not-configured stubs; no API keys exist in the test environment and none were created. Docker is the only live adapter, and containers cannot start in the test VM (runc <code>setns</code> not permitted), so <code>docker compose up</code> and live container execution are blocked there, not claimed.</li>
+<li><b>No live SPIRE server / agent test.</b> The v0.4d client has not been tested against a real SPIRE agent; JWT-SVIDs are not wired, and there is no SPIRE bundle verification on the gateway side.</li>
+<li><b>No live multi-replica Kubernetes test.</b> HA fail-closed is implemented (advisory locks, PDB, probes) but no cluster was available; the Helm chart was not rendered (no helm binary in the test environment).</li>
+<li><b>Tool registry and Agent Cards are in-memory.</b> They do not survive a restart; there is no card revocation list yet, and no cross-platform card trust.</li>
+<li><b>Idempotency store and quota counters are per-replica.</b> A shared store is the next release; a multi-replica deployment can double-apply an idempotent request until then.</li>
+<li><b>Release engineering is incomplete.</b> SLSA provenance generation and cosign signing are post-1.0; no signed tags have been created.</li>
+<li><b>Revocation plumbing gaps.</b> No SSF retry / backoff queue (a down receiver misses events until the next revoke), no persistent <code>jti</code> replay store, no IdP CAEP receiver profiles, no provider-side token revocation on revoke.</li>
+<li><b>Permission-set and chain gaps.</b> Named permission sets are checked by equality, with no subset registry yet; chain hops are verified against live grants, not per-hop session tokens; there is no per-hop attestation (attestation covers the leaf workload only).</li>
+<li><b>Live Postgres conformance needs a fresh / empty database per run.</b> One end-to-end test flaked once under full-suite <code>-race</code> load (dev-login 404, not reproduced in isolation) and is being watched.</li>
+</ul>
+<h3>What this status means for adoption</h3>
+<p>The reference implementation is usable today for evaluation and for a single-team deployment where the stubbed items are understood and accepted: it enforces the core guarantees — placeholder-only agents, per-call policy with step-up, short-lived audience-bound tokens, hash-chained audit, and measured revocation — on the Docker and local adapters. It is not yet an enterprise fleet deployment: multi-replica HA, cloud adapters, persistent registry state and signed releases are the work that remains before a Section 24 conformance claim can be made. That work is tracked in the open, in the same repository, and each item above names the test that will close it.</p>
+<div class="footer"><span>Agentic Identity Security Architecture — v1.3</span><span>19</span></div>
+</div>
+
+</body></html>
