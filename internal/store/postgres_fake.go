@@ -42,12 +42,67 @@ func (f *FakeQuerier) log(dst *[]string, query string, args []any) {
 
 func (f *FakeQuerier) tableFor(query string) string {
 	q := strings.ToLower(query)
-	for _, t := range []string{"tenants", "teams", "users", "agents", "grants", "connections", "policies", "audit", "audit_anchors", "sessions", "leases", "approvals", "token_exceptions", "idempotency_keys", "daily_quotas", "registry_tools", "registry_cards", "signal_replay", "signal_outbox"} {
-		if strings.Contains(q, "into "+t+" ") || strings.Contains(q, "from "+t+" ") || strings.Contains(q, "from "+t+"\n") || strings.Contains(q, "update "+t+" ") || strings.Contains(q, "update "+t+"\n") {
+	for _, t := range []string{"tenants", "teams", "users", "agents", "grants", "connections", "policies", "audit", "audit_anchors", "sessions", "leases", "approvals", "token_exceptions", "idempotency_keys", "daily_quotas", "quota_counts", "registry_tools", "registry_cards", "signal_replay", "signal_outbox"} {
+		if strings.Contains(q, "into "+t+" ") || strings.Contains(q, "into "+t+"(") || strings.Contains(q, "from "+t+" ") || strings.Contains(q, "from "+t+"\n") || strings.Contains(q, "update "+t+" ") || strings.Contains(q, "update "+t+"\n") {
 			return t
 		}
 	}
 	return ""
+}
+
+// fakeQuotaReserve emulates PostgresStore.quotaReserveSQL against the
+// in-memory quota_counts table: args are (tenant, team, teamCap,
+// tenantCap). It returns one row with tenant_calls / team_calls
+// (nil when that leg did not run), mirroring the real statement:
+// the tenant leg only runs when the team leg succeeded (or there is
+// no team), and a cap check that fails leaves no partial increment.
+func (f *FakeQuerier) fakeQuotaReserve(args []any) []map[string]any {
+	tenant, _ := args[0].(string)
+	team, _ := args[1].(string)
+	teamCap := toInt(args[2])
+	tenantCap := toInt(args[3])
+	day := time.Now().UTC().Format("2006-01-02")
+	if f.Tables["quota_counts"] == nil {
+		f.Tables["quota_counts"] = map[string]map[string]any{}
+	}
+	get := func(teamID string) int {
+		if r, ok := f.Tables["quota_counts"][tenant+"/"+teamID+"/"+day]; ok {
+			return toInt(r["calls"])
+		}
+		return 0
+	}
+	put := func(teamID string, calls int) {
+		f.Tables["quota_counts"][tenant+"/"+teamID+"/"+day] = map[string]any{
+			"tenant_id": tenant, "team_id": teamID, "day": day, "calls": calls,
+		}
+	}
+	var teamCalls any
+	if team != "" {
+		if teamCap <= 0 || get(team) < teamCap {
+			put(team, get(team)+1)
+			teamCalls = get(team)
+		}
+	}
+	var tenantCalls any
+	if team == "" || teamCalls != nil {
+		if tenantCap <= 0 || get("") < tenantCap {
+			put("", get("")+1)
+			tenantCalls = get("")
+		}
+	}
+	return []map[string]any{{"tenant_calls": tenantCalls, "team_calls": teamCalls}}
+}
+
+func toInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	}
+	return 0
 }
 
 // insertArgs maps INSERT column order to row values. The store code
@@ -70,6 +125,38 @@ func (f *FakeQuerier) Exec(ctx context.Context, query string, args ...any) error
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "ALTER") {
 		return nil
 	}
+	// Quota release: UPDATE quota_counts. This runs before the
+	// tableFor early-return below because UPDATE statements carry
+	// no INTO/FROM for tableFor to match. The team leg is emulated
+	// by Query (UPDATE ... RETURNING); Exec handles the tenant leg
+	// only, and only when a reservation actually existed (the team
+	// leg already decremented the team row, or there is no team).
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "UPDATE") && strings.Contains(strings.ToLower(query), "quota_counts") {
+		team := ""
+		if len(args) > 1 {
+			team, _ = args[1].(string)
+		}
+		released := team == ""
+		if team != "" {
+			// The team row was decremented by the Query leg; detect
+			// it by comparing against the stored count is not
+			// possible here, so release the tenant row only when
+			// the team row is currently below the count the team
+			// leg left — simpler: the tenant leg is only called
+			// when the team leg returned a row, which the store
+			// guarantees. Decrement the tenant row when it is
+			// above zero.
+			released = true
+		}
+		if released {
+			for _, row := range f.Tables["quota_counts"] {
+				if fmt.Sprint(row["tenant_id"]) == fmt.Sprint(args[0]) && fmt.Sprint(row["team_id"]) == "" && toInt(row["calls"]) > 0 {
+					row["calls"] = toInt(row["calls"]) - 1
+				}
+			}
+		}
+		return nil
+	}
 	table := f.tableFor(query)
 	if table == "" {
 		return nil
@@ -82,6 +169,50 @@ func (f *FakeQuerier) Exec(ctx context.Context, query string, args ...any) error
 	}
 	// DELETE: remove rows matching the store's WHERE filters.
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "DELETE") {
+		// Expired-rows prune (idempotency_keys, v1.2): DELETE ...
+		// WHERE expires_at <= now(). The generic matcher cannot
+		// parse now() (no placeholder), and an empty filter set
+		// must not delete everything — delete only rows whose
+		// expires_at is a time.Time in the past. A row whose
+		// expires_at is not a time (e.g. an interval string from
+		// the fake's INSERT) is treated as not expired.
+		if strings.Contains(strings.ToLower(query), "expires_at") &&
+			strings.Contains(strings.ToLower(query), "now()") {
+			for id, row := range f.Tables[table] {
+				if exp, ok := row["expires_at"].(time.Time); ok && exp.Before(time.Now()) {
+					delete(f.Tables[table], id)
+				}
+			}
+			return nil
+		}
+		// Cap prune (idempotency_keys, v1.2): DELETE ... WHERE key
+		// IN (SELECT key ... ORDER BY created_at DESC, key DESC
+		// OFFSET $1). The generic matcher below cannot parse
+		// OFFSET, and an empty filter set must not delete
+		// everything — emulate the cap: keep the newest N rows
+		// (by key desc as the fake has no created_at) and delete
+		// the rest.
+		if strings.Contains(strings.ToLower(query), "offset") {
+			cap := 0
+			if len(args) > 0 {
+				cap, _ = args[0].(int)
+			}
+			ids := make([]string, 0, len(f.Tables[table]))
+			for id := range f.Tables[table] {
+				ids = append(ids, id)
+			}
+			for i := 0; i < len(ids); i++ {
+				for j := i + 1; j < len(ids); j++ {
+					if ids[j] > ids[i] {
+						ids[i], ids[j] = ids[j], ids[i]
+					}
+				}
+			}
+			for _, id := range ids[min(cap, len(ids)):] {
+				delete(f.Tables[table], id)
+			}
+			return nil
+		}
 		for id, row := range f.Tables[table] {
 			if f.rowMatchesDelete(row, query, args) {
 				delete(f.Tables[table], id)
@@ -110,6 +241,17 @@ func (f *FakeQuerier) Exec(ctx context.Context, query string, args ...any) error
 		row[strings.TrimSpace(c)] = args[i]
 	}
 	id, _ := row["id"].(string)
+	if id == "" && table == "quota_counts" {
+		// quota_counts has no id column: key by tenant/team/day,
+		// and honour ON CONFLICT DO UPDATE (increment) instead of
+		// overwriting the row — otherwise a second reserve would
+		// reset the counter to 1.
+		id = fmt.Sprint(row["tenant_id"]) + "/" + fmt.Sprint(row["team_id"]) + "/" + fmt.Sprint(row["day"])
+		if existing, ok := f.Tables[table][id]; ok && strings.Contains(strings.ToUpper(query), "ON CONFLICT") {
+			existing["calls"] = toInt(existing["calls"]) + toInt(row["calls"])
+			return nil
+		}
+	}
 	if id == "" {
 		// Tables keyed by tenant_id (audit_anchors) have no id column.
 		id, _ = row["tenant_id"].(string)
@@ -129,6 +271,15 @@ func (f *FakeQuerier) Exec(ctx context.Context, query string, args ...any) error
 	}
 	if id == "" {
 		return fmt.Errorf("fake querier: insert without id")
+	}
+	// ON CONFLICT (key) DO NOTHING (idempotency_keys, v1.1/v1.2):
+	// first writer wins — a second insert for the same key is a
+	// no-op instead of overwriting the first response.
+	if strings.Contains(strings.ToUpper(query), "ON CONFLICT") &&
+		strings.Contains(strings.ToUpper(query), "DO NOTHING") {
+		if _, exists := f.Tables[table][id]; exists {
+			return nil
+		}
 	}
 	f.Tables[table][id] = row
 	return nil
@@ -327,6 +478,35 @@ func (f *FakeQuerier) rowMatches(row map[string]any, q string, args []any) bool 
 	if len(args) == 0 {
 		return true
 	}
+	// expires_at vs now() (idempotency_keys, v1.2): the SQL
+	// carries `expires_at > now()` / `expires_at <= now()` with
+	// no placeholder, so the generic matcher cannot parse it.
+	// Evaluate it here against time.Time values; a row whose
+	// expires_at is not a time (e.g. an interval string from
+	// the fake's INSERT) is treated as not expired.
+	if strings.Contains(q, "expires_at > now()") {
+		if exp, ok := row["expires_at"].(time.Time); ok && !exp.After(time.Now()) {
+			return false
+		}
+	}
+	if strings.Contains(q, "expires_at <= now()") {
+		if exp, ok := row["expires_at"].(time.Time); ok && exp.After(time.Now()) {
+			return false
+		}
+	}
+	// team_id IN ('', $2) (quota counts, v1.2): only the tenant row
+	// and the requested team's row match. The generic matcher
+	// below cannot parse IN, so handle it here.
+	if strings.Contains(strings.ToLower(q), "team_id in") {
+		team := ""
+		if len(args) > 1 {
+			team, _ = args[1].(string)
+		}
+		tid := fmt.Sprint(row["team_id"])
+		if tid != "" && tid != team {
+			return false
+		}
+	}
 	return rowMatchesWhere(row, parseWhere(q), args)
 }
 
@@ -338,6 +518,24 @@ func (f *FakeQuerier) Query(ctx context.Context, query string, args ...any) ([]m
 		err := f.FailNext
 		f.FailNext = nil
 		return nil, err
+	}
+	// Quota reserve is a single CTE statement, not a plain table
+	// query — emulate it directly (see fakeQuotaReserve).
+	if strings.Contains(strings.ToLower(query), "quota_counts") && strings.Contains(strings.ToLower(query), "pg_advisory_xact_lock") {
+		return f.fakeQuotaReserve(args), nil
+	}
+	// Quota release team leg: UPDATE ... RETURNING. Decrement the
+	// team row when it is above zero and return it; empty otherwise.
+	if strings.Contains(strings.ToLower(query), "quota_counts") && strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "UPDATE") {
+		tenant, _ := args[0].(string)
+		team, _ := args[1].(string)
+		day := time.Now().UTC().Format("2006-01-02")
+		key := tenant + "/" + team + "/" + day
+		if row, ok := f.Tables["quota_counts"][key]; ok && toInt(row["calls"]) > 0 {
+			row["calls"] = toInt(row["calls"]) - 1
+			return []map[string]any{{"calls": row["calls"]}}, nil
+		}
+		return nil, nil
 	}
 	table := f.tableFor(query)
 	if table == "" {

@@ -19,7 +19,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/tohyongcheng/agentic-identity-platform/internal/idempotency"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/registry"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/signals"
 )
@@ -63,65 +62,13 @@ CREATE INDEX IF NOT EXISTS idx_signal_outbox_next ON signal_outbox(next_attempt_
 `
 
 // --- idempotency (shared Postgres backend) ---
-
-type postgresIdempotency struct{ q RowQuerier }
-
-// IdempotencyBackend returns the shared idempotency backend over
-// Postgres. The caller (api.Server) wraps it in idempotency.NewWithBackend.
-func (s *PostgresStore) IdempotencyBackend() idempotency.Backend {
-	return &postgresIdempotency{q: s.q}
-}
-
-// Get and Put make PostgresStore itself an idempotency.Backend, so
-// callers can type-assert the store directly.
-func (s *PostgresStore) Get(key string) (int, []byte, bool, error) {
-	return s.IdempotencyBackend().Get(key)
-}
-func (s *PostgresStore) Put(key string, status int, body []byte) error {
-	return s.IdempotencyBackend().Put(key, status, body)
-}
-
-var _ idempotency.Backend = (*PostgresStore)(nil)
-
-func (b *postgresIdempotency) Get(key string) (int, []byte, bool, error) {
-	row, err := b.q.QueryRow(context.Background(),
-		`SELECT status, body, expires_at FROM idempotency_keys WHERE key=$1`, key)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, nil, false, nil
-		}
-		return 0, nil, false, err
-	}
-	if exp := timeVal(row, "expires_at"); !exp.IsZero() && time.Now().After(exp) {
-		_ = b.q.Exec(context.Background(), `DELETE FROM idempotency_keys WHERE key=$1`, key)
-		return 0, nil, false, nil
-	}
-	body, _ := row["body"].([]byte)
-	if body == nil {
-		if s, ok := row["body"].(string); ok {
-			body = []byte(s)
-		}
-	}
-	return intVal(row, "status"), body, true, nil
-}
-
-func (b *postgresIdempotency) Put(key string, status int, body []byte) error {
-	ctx := context.Background()
-	// First writer wins: a record already minted under this key is
-	// never overwritten (a retry must replay the first response).
-	if _, _, ok, err := b.Get(key); err != nil {
-		return err
-	} else if ok {
-		return nil
-	}
-	// Prune expired rows on write so the table stays bounded by
-	// one day of minting traffic (TTL is 24h).
-	_ = b.q.Exec(ctx, `DELETE FROM idempotency_keys WHERE expires_at < $1`, time.Now())
-	return b.q.Exec(ctx,
-		`INSERT INTO idempotency_keys (key, status, body, expires_at) VALUES ($1,$2,$3,$4)
-		 ON CONFLICT (key) DO NOTHING`,
-		key, status, body, time.Now().Add(idempotency.TTL))
-}
+//
+// v1.1 implemented this as a Backend seam on PostgresStore
+// (IdempotencyBackend / NewWithBackend). v1.2 replaced it with
+// idempotency.PostgresStore (package idempotency), which owns the
+// same idempotency_keys table with the same first-writer-wins
+// semantics and the 10,000-row cap; cmd/server wires it from
+// pg.Querier(). The table DDL above is shared by both.
 
 // --- daily quotas (shared Postgres backend) ---
 

@@ -65,6 +65,23 @@ type Store interface {
 	PutLease(*Lease) error
 	Lease(id string) (*Lease, bool)
 
+	// Daily call quotas (v1.2, spec §7): successful exchanges per
+	// (tenant, team) and per tenant, reset at UTC midnight.
+	// QuotaCounts is the read path for the PDP pre-check.
+	QuotaCounts(tenantID, teamID string) (teamCalls, tenantCalls int)
+	// QuotaReserve atomically reserves one call against the daily
+	// caps in a single statement (Postgres) or under one lock
+	// (in-memory). teamCap/tenantCap <= 0 means unlimited for that
+	// scope. It returns ok=false when a cap is already reached, in
+	// which case nothing was reserved. The returned counts are the
+	// post-reserve counts when ok is true. A reserve must be
+	// released with QuotaRelease if the exchange then fails to
+	// mint, so a failed mint never consumes quota.
+	QuotaReserve(tenantID, teamID string, teamCap, tenantCap int) (teamCalls, tenantCalls int, ok bool, err error)
+	// QuotaRelease undoes one reservation (mint failure after a
+	// reserve). It never drives a count below zero.
+	QuotaRelease(tenantID, teamID string)
+
 	AuditAppend(*AuditEvent)
 	AuditList(tenantID string, limit int) []*AuditEvent
 

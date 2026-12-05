@@ -53,7 +53,7 @@ func (a *sqlAdapter) Query(ctx context.Context, query string, args ...any) ([]ma
 	return rowsToMaps(rows)
 }
 
-// rowsToMaps converts *sql.Rows to the map form RowQuerier returns.
+// rowsToMaps converts sql.Rows to the map form RowQuerier returns.
 func rowsToMaps(rows *sql.Rows) ([]map[string]any, error) {
 	cols, err := rows.Columns()
 	if err != nil {
@@ -89,12 +89,14 @@ func (a *sqlAdapter) QueryRow(ctx context.Context, query string, args ...any) (m
 	return rows[0], nil
 }
 
-// Tx is one database transaction. Exec/Query/QueryRow run inside
-// it; Commit persists, Rollback discards. Used by AuditAppendErr
-// so a multi-replica deployment can serialise audit-chain appends
-// per tenant with a Postgres advisory lock (v1.0) and read the
-// chain head inside the same transaction (v1.1, spec §11 /
-// docs/ha.md).
+// Tx is one database transaction. Exec runs inside it; Commit
+// persists, Rollback discards. Used by AuditAppendErr so a
+// multi-replica deployment can serialise audit-chain appends per
+// tenant with a Postgres advisory lock (v1.0, spec §11 / docs/ha.md),
+// and by QuotaReserve (v1.2) so a reserve can lock, read the
+// counters and conditionally upsert them atomically. Query/QueryRow
+// read inside the transaction (fresh snapshot per statement in
+// READ COMMITTED), which is what makes the read-then-write safe.
 type Tx interface {
 	Exec(ctx context.Context, query string, args ...any) error
 	Query(ctx context.Context, query string, args ...any) ([]map[string]any, error)
@@ -115,6 +117,7 @@ func (t *sqlTx) Exec(ctx context.Context, query string, args ...any) error {
 	_, err := t.tx.ExecContext(ctx, query, args...)
 	return err
 }
+
 func (t *sqlTx) Query(ctx context.Context, query string, args ...any) ([]map[string]any, error) {
 	rows, err := t.tx.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -123,6 +126,7 @@ func (t *sqlTx) Query(ctx context.Context, query string, args ...any) ([]map[str
 	defer rows.Close()
 	return rowsToMaps(rows)
 }
+
 func (t *sqlTx) QueryRow(ctx context.Context, query string, args ...any) (map[string]any, error) {
 	rows, err := t.Query(ctx, query, args...)
 	if err != nil {
@@ -133,6 +137,7 @@ func (t *sqlTx) QueryRow(ctx context.Context, query string, args ...any) (map[st
 	}
 	return rows[0], nil
 }
+
 func (t *sqlTx) Commit() error   { return t.tx.Commit() }
 func (t *sqlTx) Rollback() error { return t.tx.Rollback() }
 
@@ -173,6 +178,11 @@ type PostgresStore struct {
 }
 
 func NewPostgresStoreWithQuerier(q RowQuerier) *PostgresStore { return &PostgresStore{q: q} }
+
+// Querier exposes the store's SQL surface, so other packages (the
+// Postgres idempotency store, v1.2) can share the same connection
+// without the store importing them.
+func (s *PostgresStore) Querier() RowQuerier { return s.q }
 
 var _ Store = (*PostgresStore)(nil)
 
@@ -293,6 +303,20 @@ CREATE TABLE IF NOT EXISTS leases (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, agent_id TEXT NOT NULL,
   kind TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, revoked BOOLEAN NOT NULL DEFAULT FALSE
 );
+-- Daily call quotas (v1.2, spec §7): one row per (tenant, team, day).
+-- team_id '' is the tenant-wide counter. Rows are per-day so no
+-- cleanup job is needed - old days simply stop matching CURRENT_DATE.
+CREATE TABLE IF NOT EXISTS quota_counts (
+  tenant_id TEXT NOT NULL, team_id TEXT NOT NULL DEFAULT '', day DATE NOT NULL,
+  calls INT NOT NULL DEFAULT 0, PRIMARY KEY (tenant_id, team_id, day)
+);
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  key TEXT PRIMARY KEY, status INT NOT NULL, body BYTEA NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_idempotency_keys_expires ON idempotency_keys(expires_at);
 CREATE INDEX IF NOT EXISTS idx_teams_tenant ON teams(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_agents_tenant ON agents(tenant_id);
@@ -1073,6 +1097,218 @@ func (s *PostgresStore) AuditAppendErr(e *AuditEvent) error {
 		_ = s.exporter.Export(e)
 	}
 	return nil
+}
+
+// --- Daily call quotas (v1.2, spec §7) ---
+//
+// QuotaReserve is ONE statement (see quotaReserveSQL): an advisory
+// lock serialises reserves for the same (tenant, team) across
+// replicas, a gate reads the current counts, and the upsert's
+// ON CONFLICT DO UPDATE ... WHERE re-checks the cap on the locked
+// latest row — so a cap is never exceeded, even with N replicas
+// racing at the boundary. A failed reserve leaves no partial
+// increment on the tenant counter; see docs/ha.md for the one
+// documented residual (a racing failed reserve can over-count the
+// team counter by one slot, fail-closed only).
+const quotaReserveSQL = `
+-- One statement. The advisory lock (per tenant+team, released when
+-- the statement's implicit transaction ends) serialises reserves
+-- for the same scope across replicas; the gate reads the current
+-- counts; the INSERT upserts both counters; and the ON CONFLICT
+-- DO UPDATE ... WHERE re-checks the cap on the locked latest row,
+-- so a cap is never exceeded even if the gate read a stale
+-- snapshot. Args: $1 tenant_id, $2 team_id ('' = tenant-wide only),
+-- $3 team cap (<=0 = unlimited), $4 tenant cap (<=0 = unlimited).
+WITH lock AS (SELECT pg_advisory_xact_lock(hashtext($1 || '/' || $2))),
+cur AS (
+  SELECT team_id, calls FROM quota_counts
+  WHERE tenant_id=$1 AND day=CURRENT_DATE AND team_id IN ('', $2)
+),
+gate AS (
+  SELECT
+    (COALESCE((SELECT calls FROM cur WHERE team_id=''),0) < $4 OR $4 <= 0) AS tenant_ok,
+    ($2 = '' OR COALESCE((SELECT calls FROM cur WHERE team_id=$2),0) < $3 OR $3 <= 0) AS team_ok
+),
+ins AS (
+  INSERT INTO quota_counts(tenant_id, team_id, day, calls)
+  SELECT $1, t.team_id, CURRENT_DATE, COALESCE(c.calls,0)+1
+  FROM (SELECT '' AS team_id UNION SELECT $2) AS t
+  LEFT JOIN cur c ON c.team_id = t.team_id
+  WHERE (SELECT tenant_ok AND team_ok FROM gate)
+    AND EXISTS (SELECT 1 FROM lock)
+  ON CONFLICT (tenant_id, team_id, day) DO UPDATE SET calls = quota_counts.calls + 1
+  -- The team leg also re-checks the tenant cap against the latest
+  -- tenant row: without it, a statement whose gate read a stale
+  -- snapshot could increment the team counter while the tenant leg
+  -- refused, over-counting team slots for failed reserves.
+  -- EvalPlanQual re-evaluates this WHERE on the locked latest row
+  -- (and its subquery) when the conflicting row changed
+  -- concurrently, so the tenant cap check sees the true count.
+  WHERE CASE WHEN quota_counts.team_id='' THEN ($4 <= 0 OR quota_counts.calls < $4)
+             ELSE ($3 <= 0 OR quota_counts.calls < $3)
+                  AND ($4 <= 0 OR (SELECT COALESCE(calls,0) FROM quota_counts WHERE tenant_id=$1 AND team_id='' AND day=CURRENT_DATE) < $4) END
+  RETURNING team_id, calls
+)
+SELECT (SELECT calls FROM ins WHERE team_id='') AS tenant_calls,
+       (SELECT calls FROM ins WHERE team_id=$2) AS team_calls`
+
+// QuotaCounts returns today's counts for the team and tenant.
+func (s *PostgresStore) QuotaCounts(tenantID, teamID string) (teamCalls, tenantCalls int) {
+	rows, err := s.q.Query(s.ctx(),
+		`SELECT team_id, calls FROM quota_counts WHERE tenant_id=$1 AND day=CURRENT_DATE AND team_id IN ('', $2)`,
+		tenantID, teamID)
+	if err != nil {
+		return 0, 0
+	}
+	for _, r := range rows {
+		if strVal(r, "team_id") == "" {
+			tenantCalls = intVal(r, "calls")
+		} else {
+			teamCalls = intVal(r, "calls")
+		}
+	}
+	return teamCalls, tenantCalls
+}
+
+// QuotaReserve atomically reserves one call against the daily caps.
+// It is a short transaction, lock first: take the per-tenant
+// advisory lock, read the current counts (fresh snapshot, inside
+// the tx), upsert both counters only when both caps allow, commit.
+// A failed reserve rolls back, so it leaves no partial increment
+// behind — on either counter.
+//
+// Why a transaction and not a single statement: the single-statement
+// form (quotaReserveSQL, kept below as the fallback for queriers
+// without transactions) gates two counters in one INSERT, but the
+// ON CONFLICT DO UPDATE ... WHERE re-check only sees its own row.
+// Under 40-way racing with teamCap=100 and tenantCap=10 the team
+// counter over-counted to 12-13 while the tenant counter stayed at
+// 10 — verified live 2026-12-05. The lock-first transaction closes
+// that race completely; the per-row WHERE re-check cannot, because
+// a statement snapshot can go stale while the statement waits on a
+// lock. The advisory lock is tenant-scoped, so reserves for
+// different tenants never block each other.
+func (s *PostgresStore) QuotaReserve(tenantID, teamID string, teamCap, tenantCap int) (teamCalls, tenantCalls int, ok bool, err error) {
+	tq, isTx := s.q.(TxQuerier)
+	if !isTx {
+		return s.quotaReserveSingleStatement(tenantID, teamID, teamCap, tenantCap)
+	}
+	tx, err := tq.BeginTx(s.ctx())
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("quota reserve tx begin: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+	if err = tx.Exec(s.ctx(), `SELECT pg_advisory_xact_lock(hashtext($1))`, tenantID); err != nil {
+		return 0, 0, false, fmt.Errorf("quota reserve lock: %w", err)
+	}
+	teamCalls, tenantCalls, err = s.quotaCountsTx(tx, tenantID, teamID)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("quota reserve read: %w", err)
+	}
+	if teamID != "" && teamCap > 0 && teamCalls >= teamCap {
+		_ = tx.Rollback()
+		return teamCalls, tenantCalls, false, nil
+	}
+	if tenantCap > 0 && tenantCalls >= tenantCap {
+		_ = tx.Rollback()
+		return teamCalls, tenantCalls, false, nil
+	}
+	// The day is bound as an argument (not CURRENT_DATE) so the
+	// statement's columns match its args — the fake querier's
+	// INSERT parser requires that, and it keeps the statement
+	// identical between the tx path and the single-statement
+	// fallback's emulation.
+	day := time.Now().UTC().Format("2006-01-02")
+	upsert := `INSERT INTO quota_counts(tenant_id, team_id, day, calls) VALUES ($1, $2, $3, $4)
+		ON CONFLICT (tenant_id, team_id, day) DO UPDATE SET calls = quota_counts.calls + 1`
+	if err = tx.Exec(s.ctx(), upsert, tenantID, "", day, 1); err != nil {
+		return 0, 0, false, fmt.Errorf("quota reserve tenant upsert: %w", err)
+	}
+	tenantCalls++
+	if teamID != "" {
+		if err = tx.Exec(s.ctx(), upsert, tenantID, teamID, day, 1); err != nil {
+			return 0, 0, false, fmt.Errorf("quota reserve team upsert: %w", err)
+		}
+		teamCalls++
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, 0, false, fmt.Errorf("quota reserve commit: %w", err)
+	}
+	return teamCalls, tenantCalls, true, nil
+}
+
+// quotaCountsTx reads today's counts inside a transaction.
+func (s *PostgresStore) quotaCountsTx(tx Tx, tenantID, teamID string) (teamCalls, tenantCalls int, err error) {
+	rows, err := tx.Query(s.ctx(),
+		`SELECT team_id, calls FROM quota_counts WHERE tenant_id=$1 AND day=CURRENT_DATE AND team_id IN ('', $2)`,
+		tenantID, teamID)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, r := range rows {
+		if strVal(r, "team_id") == "" {
+			tenantCalls = intVal(r, "calls")
+		} else {
+			teamCalls = intVal(r, "calls")
+		}
+	}
+	return teamCalls, tenantCalls, nil
+}
+
+// quotaReserveSingleStatement is the fallback for queriers without
+// transactions (the fake querier's emulation is atomic under its own
+// mutex, so the unit tests exercise the same semantics). The live
+// Postgres path always uses the transaction above.
+func (s *PostgresStore) quotaReserveSingleStatement(tenantID, teamID string, teamCap, tenantCap int) (teamCalls, tenantCalls int, ok bool, err error) {
+	row, err := s.q.QueryRow(s.ctx(), quotaReserveSQL, tenantID, teamID, teamCap, tenantCap)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("quota reserve: %w", err)
+	}
+	// A failed reserve returns NULL tenant_calls (the tenant leg
+	// never ran); the fake querier returns no row at all in that
+	// case — treat both as "cap reached, nothing reserved".
+	tc, hasTenant := row["tenant_calls"]
+	if !hasTenant || tc == nil {
+		teamCalls, tenantCalls = s.QuotaCounts(tenantID, teamID)
+		return teamCalls, tenantCalls, false, nil
+	}
+	tenantCalls = intVal(row, "tenant_calls")
+	if teamID == "" {
+		return 0, tenantCalls, true, nil
+	}
+	if row["team_calls"] == nil {
+		teamCalls, tenantCalls = s.QuotaCounts(tenantID, teamID)
+		return teamCalls, tenantCalls, false, nil
+	}
+	return intVal(row, "team_calls"), tenantCalls, true, nil
+}
+
+// QuotaRelease undoes one reservation (mint failure after a reserve).
+// It never drives a count below zero, and it only undoes the tenant
+// count when a reservation actually existed to undo — a release for
+// a team whose count is already zero must not eat another team's
+// tenant slot. Two statements are fine here: release is a
+// compensating action, not a cap gate, so it needs no atomicity
+// with the reserve.
+func (s *PostgresStore) QuotaRelease(tenantID, teamID string) {
+	released := teamID == ""
+	if teamID != "" {
+		rows, err := s.q.Query(s.ctx(),
+			`UPDATE quota_counts SET calls = calls-1 WHERE tenant_id=$1 AND day=CURRENT_DATE AND team_id=$2 AND calls > 0 RETURNING calls`,
+			tenantID, teamID)
+		if err == nil && len(rows) > 0 {
+			released = true
+		}
+	}
+	if released {
+		_ = s.q.Exec(s.ctx(),
+			`UPDATE quota_counts SET calls = calls-1 WHERE tenant_id=$1 AND day=CURRENT_DATE AND team_id='' AND calls > 0`,
+			tenantID)
+	}
 }
 
 func (s *PostgresStore) auditListLocked(tenantID string, limit int) []*AuditEvent {

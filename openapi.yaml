@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agentic Identity Platform API
-  version: 1.1.0
+  version: 1.2.0
   description: |
     Provider-agnostic agentic identity security. Token exchange (RFC 8693-style),
     machine-secret minting, cascading revocation, multi-tenancy, policy and
@@ -330,6 +330,8 @@ paths:
     post: {summary: "SCIM 2.0 — create Group (Team)", responses: {"201": {description: created}, "409": {description: already exists}}}
   /scim/v2/ServiceProviderConfig:
     get: {summary: "SCIM 2.0 — service provider config (honest: patch + filter supported; bulk, etag, sort unsupported)", responses: {"200": {description: ok}}}
+  /v1/signals/idp/{provider}:
+    post: {summary: "IdP CAEP/RISC receiver (v1.2) — accept one RS256-signed SET pushed by an IdP (Entra/Okta/Google); provider must be configured or all signals are refused; 202 {accepted, applied, event_type, subject, latency_ms, over_target, note}", responses: {"202": {description: "accepted (applied=false when the subject is unknown)"}, "401": {description: "bad SET / provider not configured"}}}
   /v1/signals/receive:
     post: {summary: "SSF/CAEP receiver — accept one signed SET (RFC 8417, HS256), verify and apply it idempotently; 202 {accepted, event_type, subject, latency_ms, over_target}", responses: {"202": {description: accepted}, "401": {description: bad signature / no secret configured}}}
   /v1/signals/latency:

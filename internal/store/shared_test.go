@@ -29,24 +29,20 @@ func sharedStore(t *testing.T) *PostgresStore {
 
 func TestSharedIdempotencyFake(t *testing.T) {
 	s := sharedStore(t)
-	b := s.IdempotencyBackend()
+	b := idempotency.NewPostgresStore(s.Querier())
 	key := idempotency.Key("/v1/mint", "tnt", "k1")
-	if _, _, ok, err := b.Get(key); err != nil || ok {
-		t.Fatalf("empty backend: ok=%v err=%v", ok, err)
+	if _, _, ok := b.Get(key); ok {
+		t.Fatal("empty backend: ok=true")
 	}
 	body := []byte(`{"lease_id":"l1"}` + "\n")
-	if err := b.Put(key, 200, body); err != nil {
-		t.Fatalf("Put: %v", err)
-	}
-	status, got, ok, err := b.Get(key)
-	if err != nil || !ok || status != 200 || string(got) != string(body) {
-		t.Fatalf("replay mismatch: %d %q %v %v", status, got, ok, err)
+	b.Put(key, 200, body)
+	status, got, ok := b.Get(key)
+	if !ok || status != 200 || string(got) != string(body) {
+		t.Fatalf("replay mismatch: %d %q %v", status, got, ok)
 	}
 	// First writer wins: a second Put must not overwrite.
-	if err := b.Put(key, 200, []byte(`{"lease_id":"l2"}`)); err != nil {
-		t.Fatalf("second Put: %v", err)
-	}
-	if _, got, _, _ := b.Get(key); string(got) != string(body) {
+	b.Put(key, 200, []byte(`{"lease_id":"l2"}`))
+	if _, got, _ := b.Get(key); string(got) != string(body) {
 		t.Fatalf("second Put overwrote the first response: %q", got)
 	}
 	// Expired rows are a miss.
@@ -55,7 +51,7 @@ func TestSharedIdempotencyFake(t *testing.T) {
 		"key": "exp", "status": 200, "body": []byte("x"),
 		"expires_at": time.Now().Add(-time.Hour),
 	}
-	if _, _, ok, _ := b.Get("exp"); ok {
+	if _, _, ok := b.Get("exp"); ok {
 		t.Fatal("expired idempotency row was replayed")
 	}
 }
@@ -208,16 +204,14 @@ func liveSharedStore(t *testing.T) *PostgresStore {
 
 func TestSharedStoresLive(t *testing.T) {
 	s := liveSharedStore(t)
-	// Idempotency: two separate backends (two replicas) share.
-	b1 := s.IdempotencyBackend()
-	b2 := s.IdempotencyBackend()
+	// Idempotency: two separate stores (two replicas) share.
+	b1 := idempotency.NewPostgresStore(s.Querier())
+	b2 := idempotency.NewPostgresStore(s.Querier())
 	key := idempotency.Key("/v1/mint", "tnt-live", "k1")
 	body := []byte(`{"lease_id":"live-1"}` + "\n")
-	if err := b1.Put(key, 200, body); err != nil {
-		t.Fatalf("live Put: %v", err)
-	}
-	if _, got, ok, err := b2.Get(key); err != nil || !ok || string(got) != string(body) {
-		t.Fatalf("live cross-replica replay: %q %v %v", got, ok, err)
+	b1.Put(key, 200, body)
+	if _, got, ok := b2.Get(key); !ok || string(got) != string(body) {
+		t.Fatalf("live cross-replica replay: %q %v", got, ok)
 	}
 	// Quota: increments from two backends land in one counter.
 	q1 := s.QuotaBackend()

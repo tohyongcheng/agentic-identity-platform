@@ -1,19 +1,20 @@
-# HA / multi-replica (v1.1)
+# HA / multi-replica (v1.2)
 
 ## What "HA" means here
 
-The platform is stateless except for OTEL spans/metrics (per
-replica, as usual). Everything durable lives in Postgres. That is
-the whole HA story:
+The platform is stateless except for structures that now live in
+Postgres whenever `DATABASE_URL` is set. That is the whole HA
+story:
 
 | State | Where it lives | Multi-replica behaviour |
 |---|---|---|
 | Tenants, teams, grants, policies, sessions, audit | Postgres | Shared, durable. Safe. |
 | Audit chain appends | Postgres, per-tenant advisory lock, chain head read inside the tx | Serialised per tenant (see below). |
-| Idempotency store (exchange/mint replay) | Postgres (`idempotency_keys`), 24h TTL; in-memory only in local mode | **Shared.** A retry that lands on another replica replays byte-identically instead of minting again. |
-| Daily quota counters (broker) | Postgres (`daily_quotas`), reset UTC midnight; in-memory only in local mode | **Shared.** Ceilings are exact, not replicas × cap. |
+| Idempotency store (exchange/mint replay) | Postgres (`idempotency_keys`, v1.1/v1.2), 24h TTL, 10,000-row cap; in-memory only in local mode | **Shared.** A retry that lands on another replica replays byte-identically instead of minting again. |
+| Daily quota counters (broker) | Postgres (`quota_counts`, atomic reserve, v1.2), reset UTC midnight; in-memory only in local mode | **Shared.** Ceilings are exact, not replicas × cap. |
 | Tool registry + Agent Cards | Postgres (`registry_tools`, `registry_cards`); in-memory only in local mode | **Shared.** Tools and cards survive a restart; card revocations are durable. |
 | SSF replay store + signal outbox | Postgres (`signal_replay`, `signal_outbox`); in-memory only in local mode | **Shared.** A `jti` seen by one replica is deduped by all; a down receiver is retried from the outbox by any replica. |
+| OTEL spans/metrics | OTEL exporter | Per replica, as usual. |
 
 ## Audit chain: advisory lock
 
@@ -36,6 +37,70 @@ transactions (only the test fake without `BeginTx` would), the append
 falls back to a plain INSERT — the production `sqlAdapter` always
 supports transactions.
 
+## Quota reserve: short transaction, lock-first (v1.2)
+
+The daily quota is reserved in the store immediately before the
+broker mints, so the ceiling is exact across replicas. The
+implementation is a **short transaction, lock-first**:
+
+1. `BeginTx`
+2. `pg_advisory_xact_lock(hashtext(tenant_id))` — serialises all
+   reserves for this tenant, across replicas
+3. read both counters (team + tenant) inside the transaction
+4. conditionally upsert both, or roll back when a cap refuses
+5. commit
+
+A **single-statement CTE reserve cannot atomically gate two
+counters** — that was the first implementation, and live tests
+caught it: the `ON CONFLICT DO UPDATE ... WHERE` re-check only
+sees its own row, so under 40-way racing with teamCap=100 /
+tenantCap=10 the team counter over-counted to 12–13 while the
+tenant counter stayed at 10 (3 of 5 runs failed, even after adding
+a tenant-cap subquery to the team leg's WHERE). The
+single-statement form (`quotaReserveSQL`) is kept only as a
+fallback for queriers without transactions; the transaction form
+is authoritative whenever `BeginTx` is available.
+
+Verified live: `TestQuotaReservePostgresLiveConcurrency` (40
+racers, cap 10 → exactly 10 succeed, counts exactly 10) and
+`TestQuotaReservePostgresLiveNoPartialIncrement` (teamCap 100 /
+tenantCap 10 → team == tenant == 10), both passing 5/5 fresh-DB
+runs against Postgres 16. A leaked-transaction bug (rollback
+missing on the cap-refused path) was caught in review and fixed.
+
+Without Postgres the broker falls back to the in-memory store's
+`QuotaReserve`, which is exact within one process but per
+replica — the effective ceiling is replicas × cap, and a restart
+resets the day's counts (fail-open on quota only — every other
+decision still fails closed). Quota counters reset at UTC
+midnight; denied and stepped-up calls never consume quota.
+
+## Idempotency store: Postgres when configured (v1.2)
+
+When `DATABASE_URL` is set, `cmd/server` wires
+`idempotency.NewPostgresStore(pg.Querier())` — the
+`idempotency_keys` table, capped at 10,000 rows (expired rows and
+the oldest rows past the cap are pruned on Put; rows expire after
+the 24h TTL). A client retry after a network drop replays on any
+replica instead of minting a second live credential. Without
+Postgres the in-memory store is used, with the same cap and TTL
+but per-replica replay only.
+
+Verified live: `TestPostgresStoreLiveCrossReplica` (Put on
+replica 1, Get on replica 2), `TestPostgresStoreLiveCap`,
+`TestPostgresStoreLiveExpiry`; a fake-querier unit test covers
+the cap without a database.
+
+## Helm chart: linted and rendered in CI (v1.2)
+
+`helm lint` and `helm template` (defaults, ingress-enabled, and
+in-process-TLS renders) run in CI (`.github/workflows/ci.yml`,
+`azure/setup-helm@v4`, Helm 3.18.0) and in `scripts/verify.sh`
+(skipped, not failed, when helm is not installed). The TLS render
+check greps for the mounted `tls.crt`/`tls.key` from the named
+Secret — a real check, not a parse-only one. Before v1.2 the
+templates were validated only with Go's `text/template` parser.
+
 ## Replica loss: fail closed, not fail open
 
 - A replica that loses Postgres cannot serve: every store call
@@ -53,26 +118,30 @@ supports transactions.
 
 ## What is NOT yet HA-tested
 
-- **No live multi-replica test exists.** The advisory-lock test
-  proves serialisation against one Postgres from two clients in
+- **No live multi-replica test exists.** The advisory-lock test,
+  the quota-reserve test and the idempotency cross-replica test
+  prove serialisation against one Postgres from two clients in
   this VM; a real two-replica Kubernetes deployment has not been
   run here (no cluster in this VM). The first real HA deploy is the
   live test — run it with `replicaCount: 2`, kill one pod, and watch
   `/healthz` and the audit chain verify endpoint.
-- `helm template` was not run in this VM (no `helm` binary); the
-  templates were validated with Go's `text/template` parser and the
-  values/Chart YAML parse in CI. Run `helm template` / `helm lint`
-  before first install.
 - The in-memory backends remain the local-mode behaviour: with no
   `DATABASE_URL` the idempotency store, quota counters, registry
   and SSF replay/outbox are per-process, as before. That is the
   single-binary laptop mode, not a server deployment — run server
   mode against Postgres for shared state.
+- The rate limiter is still in-process per replica (v0.4b); a
+  burst split across replicas can exceed a per-agent ceiling by
+  up to replicas × limit. A shared limiter is a later item.
+- The revocation cache is per-process: a gateway replica that
+  never receives the signal does not see it until it re-reads
+  the broker. The broker remains the source of truth for
+  `Exchange`; the cache is a fast path for replicas.
 
 ## Replica-loss test (in-process)
 
-The broker quota counters and idempotency store are exercised under
-`-race` with concurrent goroutines (`TestConcurrentAccess` in
-`internal/idempotency`, quota tests in `internal/broker`). There is
-no chaos test that kills a replica mid-flight — that needs a real
-cluster (see above).
+The broker quota reserve and idempotency store are exercised under
+`-race` with concurrent goroutines (quota race test in
+`internal/broker`, `TestConcurrentAccess` in
+`internal/idempotency`). There is no chaos test that kills a
+replica mid-flight — that needs a real cluster (see above).

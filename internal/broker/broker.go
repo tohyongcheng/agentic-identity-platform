@@ -84,6 +84,8 @@ type Broker struct {
 	// ceilings (v0.4b, spec §10). Nil means a default in-memory
 	// limiter with platform defaults is built lazily.
 	RateLimiter *ratelimit.Limiter
+	// limiterMu guards the lazy RateLimiter construction.
+	limiterMu sync.Mutex
 	// ProofIssuer mints DPoP proof tokens bound to the downstream
 	// call (v0.4b, spec §5). Nil means no downstream proof is
 	// issued — the gateway then injects on audience binding alone.
@@ -93,80 +95,26 @@ type Broker struct {
 	// enforced (default, for rollout); set it together with
 	// EnforceProof to require a proof on every exchange.
 	ProofVerifier proof.ProofToken
+	// Revokers maps provider name ("github", "google", "slack")
+	// to the upstream revoker (v1.2). Nil or missing means the
+	// provider is not configured for revocation and the revoke
+	// stays local-only for that provider's grants.
+	Revokers map[string]TokenRevoker
 	// EnforceProof, when true with a ProofVerifier set, requires
 	// every exchange to carry a valid proof token bound to POST
 	// and the requested audience. A stolen session credential
 	// alone cannot exchange.
 	EnforceProof bool
 
-	// QuotaStore, when set, is the shared daily-quota backend
-	// (server mode with Postgres, v1.1). Nil means the in-process
-	// counters below.
-	QuotaStore store.QuotaBackend
-
-	quotaMu     sync.Mutex
-	quotaDay    string
-	quotaTeam   map[string]int
-	quotaTenant map[string]int
-}
-
-// quotaCounts returns today's successful-exchange counts for the
-// agent's team and tenant. teamID "" counts under the tenant key
-// only. With a shared QuotaStore the counts come from Postgres;
-// a store error is fail-open on quota only (0, 0).
-func (b *Broker) quotaCounts(tenantID, teamID string) (teamCalls, tenantCalls int) {
-	if b.QuotaStore != nil {
-		day := b.now().UTC().Format("2006-01-02")
-		teamCalls, tenantCalls, err := b.QuotaStore.Counts(day, tenantID, teamID)
-		if err != nil {
-			return 0, 0
-		}
-		return teamCalls, tenantCalls
-	}
-	b.quotaMu.Lock()
-	defer b.quotaMu.Unlock()
-	b.quotaResetLocked()
-	if teamID != "" {
-		teamCalls = b.quotaTeam[tenantID+"/"+teamID]
-	}
-	tenantCalls = b.quotaTenant[tenantID]
-	return teamCalls, tenantCalls
-}
-
-// quotaRecord counts one successful exchange for the team and tenant.
-// With a shared QuotaStore the increment is durable in Postgres;
-// a store error is swallowed (fail-open on quota only).
-func (b *Broker) quotaRecord(tenantID, teamID string) {
-	if b.QuotaStore != nil {
-		day := b.now().UTC().Format("2006-01-02")
-		_ = b.QuotaStore.Increment(day, tenantID, teamID)
-		return
-	}
-	b.quotaMu.Lock()
-	defer b.quotaMu.Unlock()
-	b.quotaResetLocked()
-	if b.quotaTeam == nil {
-		b.quotaTeam = map[string]int{}
-	}
-	if b.quotaTenant == nil {
-		b.quotaTenant = map[string]int{}
-	}
-	if teamID != "" {
-		b.quotaTeam[tenantID+"/"+teamID]++
-	}
-	b.quotaTenant[tenantID]++
-}
-
-// quotaResetLocked clears the counters when the UTC day has rolled
-// over. Caller must hold quotaMu.
-func (b *Broker) quotaResetLocked() {
-	day := b.now().UTC().Format("2006-01-02")
-	if b.quotaDay == day {
-		return
-	}
-	b.quotaDay = day
-	b.quotaTeam = map[string]int{}
-	b.quotaTenant = map[string]int{}
+	// Daily call quotas (v1.0, spec §7; v1.2 atomic reserve):
+	// successful exchanges per (tenant, team) and per tenant,
+	// reset at UTC midnight. The counters live in the store
+	// (store.QuotaCounts / QuotaReserve / QuotaRelease), not here:
+	// the in-memory DB keeps them under one lock and Postgres
+	// reserves in a single statement, so N replicas racing at the
+	// cap boundary can no longer overrun it. Counters are never
+	// persisted across a restart (fail-open on quota only — every
+	// other decision still fails closed).
 }
 
 // ReadSecret reads a named secret for a tenant via the default secret
@@ -226,7 +174,11 @@ func (b *Broker) now() time.Time {
 	return time.Now()
 }
 
+// limiterMu guards the lazy default RateLimiter (v1.2): concurrent
+// exchanges used to race on the assignment.
 func (b *Broker) limiter() *ratelimit.Limiter {
+	b.limiterMu.Lock()
+	defer b.limiterMu.Unlock()
 	if b.RateLimiter != nil {
 		return b.RateLimiter
 	}
@@ -376,6 +328,14 @@ var (
 	// and the exchange carries no (or an invalid) proof token.
 	ErrProofRequired = errors.New("proof_token_required")
 )
+
+// TokenRevoker revokes a refresh token at the upstream provider
+// (v1.2, spec §11). oauthproviders.Provider implements it. The
+// broker calls it best-effort after a local revoke and audits the
+// outcome; a provider failure never fails the local revoke.
+type TokenRevoker interface {
+	Revoke(refreshToken string) error
+}
 
 // RateLimitError is a rate-limit breach with the scope, the
 // configured limit and how long to wait. errors.Is(err,
@@ -534,7 +494,7 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 	if agent != nil {
 		teamID = agent.TeamID
 	}
-	teamCalls, tenantCalls := b.quotaCounts(grant.TenantID, teamID)
+	teamCalls, tenantCalls := b.DB.QuotaCounts(grant.TenantID, teamID)
 	if req.ApprovalID != "" {
 		a, err := b.approvalsSvc().ValidateForResume(req.ApprovalID, approvals.ResumeCall{
 			AgentID: grant.AgentID, GrantID: grant.ID, SessionID: req.SessionID,
@@ -613,19 +573,32 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 			return nil, fmt.Errorf("vault decrypt failed: %w", err)
 		}
 	}
+	// Atomic quota reserve (v1.2): the PDP pre-check above used
+	// counts read earlier, so two exchanges racing at the cap
+	// boundary could both pass it. The reserve is the authoritative
+	// gate — one statement in Postgres, one lock in-memory — and
+	// it runs immediately before minting so a reserved slot is
+	// never held across provider latency. A mint failure releases
+	// the slot, so a failed mint never consumes quota.
+	teamCap, tenantCap := policy.QuotaCaps(b.Policies(grant.TenantID), grant.TenantID, teamID)
+	if _, _, reserved, err := b.DB.QuotaReserve(grant.TenantID, teamID, teamCap, tenantCap); err != nil {
+		b.audit(grant, req, "exchange", "deny", "quota reserve failed: "+err.Error())
+		return nil, fmt.Errorf("quota reserve failed: %w", err)
+	} else if !reserved {
+		b.audit(grant, req, "exchange", "deny", "daily call quota exhausted (atomic reserve)")
+		return nil, fmt.Errorf("%w: daily call quota exhausted", ErrPolicyDeny)
+	}
 	// Mint with the chain's effective (intersected) permissions, not
 	// the root grant's alone: a sub-agent can only narrow.
 	token, expiresIn, err := prov.Mint(refresh, verified.EffectivePermissions, req.Audience)
 	if err != nil {
+		b.DB.QuotaRelease(grant.TenantID, teamID)
 		return nil, fmt.Errorf("provider %s mint failed: %w", providerName, err)
 	}
 	if sess != nil {
 		sess.CallCount++
 		_ = b.DB.PutSession(sess)
 	}
-	// v1.0: count the successful exchange against the team and
-	// tenant daily quotas (denied / stepped-up calls never count).
-	b.quotaRecord(grant.TenantID, teamID)
 	// Single use: an approved approval is consumed only after the
 	// resumed exchange has minted successfully, so a mint failure
 	// leaves the approval usable for a retry.
@@ -1006,6 +979,10 @@ func (b *Broker) revoke(kind, id, reason string, transmit bool) (n int, err erro
 	now := b.now()
 	n = 0
 	tenantID := ""
+	// revokedGrants collects the grants this call actually revoked,
+	// so provider-side revocation (below) only runs for grants
+	// whose state changed here — not for grants revoked long ago.
+	var revokedGrants []*store.Grant
 	switch strings.ToLower(kind) {
 	case "grant":
 		if g, ok := b.DB.Grant(id); ok && !g.Revoked {
@@ -1016,6 +993,7 @@ func (b *Broker) revoke(kind, id, reason string, transmit bool) (n int, err erro
 				return 0, err
 			}
 			n++
+			revokedGrants = append(revokedGrants, g)
 			b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", now.UnixNano()), Timestamp: now, TenantID: g.TenantID, Actor: "control-plane", GrantID: g.ID, Action: "revoke", Decision: "allow", Detail: "grant revoked: " + reason})
 		}
 		n += b.revokeExceptions(func(e *store.TokenException) bool { return e.GrantID == id })
@@ -1045,6 +1023,7 @@ func (b *Broker) revoke(kind, id, reason string, transmit bool) (n int, err erro
 						return 0, err
 					}
 					n++
+					revokedGrants = append(revokedGrants, g)
 					b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", now.UnixNano()), Timestamp: now, TenantID: g.TenantID, Actor: "control-plane", GrantID: g.ID, Action: "revoke", Decision: "allow", Detail: "grant revoked by agent cascade: " + reason})
 				}
 			}
@@ -1062,6 +1041,7 @@ func (b *Broker) revoke(kind, id, reason string, transmit bool) (n int, err erro
 					return 0, err
 				}
 				n++
+				revokedGrants = append(revokedGrants, g)
 				b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", now.UnixNano()), Timestamp: now, TenantID: g.TenantID, Actor: "control-plane", GrantID: g.ID, Action: "revoke", Decision: "allow", Detail: "grant revoked by user cascade: " + reason})
 			}
 		}
@@ -1074,6 +1054,11 @@ func (b *Broker) revoke(kind, id, reason string, transmit bool) (n int, err erro
 	default:
 		return 0, errors.New("revoke kind must be grant|session|agent|user")
 	}
+	// Provider-side revocation (v1.2): tell each upstream provider
+	// the refresh token is dead, so a stolen refresh cannot mint
+	// new access tokens. Best-effort and audited per grant; a
+	// provider failure never fails the local revoke.
+	b.revokeAtProviders(revokedGrants, reason, now)
 	// SSF/CAEP propagation (v0.4d): transmit after the state change,
 	// only when something actually changed. A transmission failure
 	// is audited, never returned — the revoke already happened.
@@ -1090,4 +1075,69 @@ func (b *Broker) revoke(kind, id, reason string, transmit bool) (n int, err erro
 		}
 	}
 	return n, nil
+}
+
+// revokeAtProviders revokes each revoked grant's refresh token at
+// its upstream provider (v1.2). Best-effort: every outcome is
+// audited (action "provider_revoke"), failures never fail the local
+// revoke, and a grant with no connection, no revoker, or a demo
+// provider is skipped silently — the local revoke is what matters.
+func (b *Broker) revokeAtProviders(grants []*store.Grant, reason string, now time.Time) {
+	if len(b.Revokers) == 0 {
+		return
+	}
+	for _, g := range grants {
+		provider := ""
+		if len(g.Services) > 0 {
+			provider = providerForAudience(g.Services[0])
+		}
+		revoker, ok := b.Revokers[provider]
+		if !ok || revoker == nil || provider == "" || provider == "demo" {
+			continue
+		}
+		refresh, err := b.decryptGrantRefresh(g)
+		if err != nil {
+			b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", now.UnixNano()), Timestamp: now, TenantID: g.TenantID, Actor: "control-plane", GrantID: g.ID, Action: "provider_revoke", Decision: "deny", Detail: "provider " + provider + " revoke skipped (refresh unreadable): " + reason})
+			continue
+		}
+		if err := revoker.Revoke(refresh); err != nil {
+			b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", now.UnixNano()), Timestamp: now, TenantID: g.TenantID, Actor: "control-plane", GrantID: g.ID, Action: "provider_revoke", Decision: "deny", Detail: "provider " + provider + " revoke failed (local revoke still applied): " + err.Error()})
+			continue
+		}
+		b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", now.UnixNano()), Timestamp: now, TenantID: g.TenantID, Actor: "control-plane", GrantID: g.ID, Action: "provider_revoke", Decision: "allow", Detail: "provider " + provider + " revoked refresh token: " + reason})
+	}
+}
+
+// decryptGrantRefresh decrypts a grant's connection refresh token
+// (same team-fallback logic as Exchange: the agent's team, then the
+// grant user's team, then the tenant-level key).
+func (b *Broker) decryptGrantRefresh(g *store.Grant) (string, error) {
+	var conn *store.Connection
+	for _, c := range b.DB.ListConnections(g.TenantID) {
+		if c.UserID != g.UserID {
+			continue
+		}
+		if conn == nil {
+			conn = c
+		}
+		if len(g.Services) > 0 && c.Provider == providerForAudience(g.Services[0]) {
+			conn = c
+			break
+		}
+	}
+	if conn == nil || conn.EncryptedRefresh == "" {
+		return "", errors.New("no connection with a stored refresh token for grant " + g.ID)
+	}
+	teamIDs := []string{}
+	if a, ok := b.DB.Agent(g.AgentID); ok && a.TeamID != "" {
+		teamIDs = append(teamIDs, a.TeamID)
+	}
+	if u, ok := b.DB.User(g.UserID); ok && u.TeamID != "" {
+		teamIDs = append(teamIDs, u.TeamID)
+	}
+	refresh, err := b.Vault.DecryptRefreshFor(conn.TenantID, teamIDs, conn.EncryptedRefresh)
+	if err != nil {
+		refresh, err = b.Vault.DecryptRefresh(conn.TenantID, conn.EncryptedRefresh)
+	}
+	return refresh, err
 }

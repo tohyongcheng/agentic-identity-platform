@@ -52,6 +52,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/idempotency"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/idpcaep"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/localkeychain"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/oauthproviders"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
@@ -200,12 +201,17 @@ func main() {
 	// mode, durable); otherwise the in-memory + JSON file DB
 	// (default, local/laptop mode). Both implement store.Store.
 	var db store.Store
+	// idemStore is the Idempotency-Key replay store. Postgres
+	// (v1.2) shares it across replicas, so a client retry replays
+	// on any replica; the in-memory store is used otherwise.
+	var idemStore idempotency.Store
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
 		pg, err := store.OpenPostgres(context.Background(), dsn)
 		if err != nil {
 			log.Fatalf("postgres store: %v", err)
 		}
 		db = pg
+		idemStore = idempotency.NewPostgresStore(pg.Querier())
 		log.Printf("store: postgres (DATABASE_URL set)")
 	} else {
 		fileDB := store.New(filepath.Join(*dataDir, "state.json"))
@@ -252,22 +258,29 @@ func main() {
 		oauthProviders["slack"] = p
 		log.Printf("oauth provider configured: slack")
 	}
+	// Provider-side revocation (v1.2): the same OAuth providers
+	// that mint tokens also revoke refresh tokens upstream when a
+	// grant is revoked. A provider with no client credentials is
+	// never registered, so its grants stay local-only.
+	revokers := map[string]broker.TokenRevoker{}
+	for name, p := range oauthProviders {
+		revokers[name] = p
+	}
 	br := &broker.Broker{
 		DB: db, Vault: vlt, Obs: obs,
 		Providers: brokerProviders,
+		Revokers:  revokers,
 		Policies: func(tenantID string) []*store.Policy {
 			return db.ListPolicies(tenantID)
 		},
 	}
-	// Shared daily quotas (v1.1): when the store implements the
-	// quota seam, every replica enforces the same ceiling from
-	// Postgres (or the in-process counters of the file DB in
-	// local mode). Without it the broker falls back to its own
-	// in-process counters.
-	if qb, ok := db.(store.QuotaBackend); ok {
-		br.QuotaStore = qb
-		log.Printf("quota: shared store")
-	}
+	// Daily quotas: enforced by the broker through the store's
+	// atomic QuotaReserve (v1.2, spec §7) — db.QuotaReserve on the
+	// Store interface — so every replica enforces the same ceiling
+	// from Postgres (or the in-process counters of the file DB in
+	// local mode). The v1.1 QuotaBackend Counts/Increment seam
+	// remains on the store for direct reads; the broker no longer
+	// goes through it.
 
 	// Secret providers — free / open source only, no paid tier.
 	// Default is the built-in local vault; Infisical (MIT core),
@@ -429,6 +442,33 @@ func main() {
 		log.Printf("ssf: persistent replay + outbox (postgres)")
 	}
 
+	// IdP CAEP receiver profiles (v1.2): Entra, Okta and Google act
+	// as SSF transmitters and push signed SETs to
+	// POST /v1/signals/idp/{provider}. A provider with no profile
+	// configured refuses all signals. Per-provider overrides:
+	// AIP_CAEP_<NAME>_ISSUER / _JWKS_URL / _AUDIENCE (NAME =
+	// ENTRA, OKTA, GOOGLE). See docs/revocation.md.
+	idpVerifiers := map[string]*idpcaep.Verifier{}
+	for _, prof := range idpcaep.DefaultProfiles(os.Getenv("AIP_CAEP_ENTRA_TENANT"), os.Getenv("AIP_CAEP_OKTA_DOMAIN")) {
+		upper := strings.ToUpper(prof.Name)
+		if v := os.Getenv("AIP_CAEP_" + upper + "_ISSUER"); v != "" {
+			prof.Issuer = v
+		}
+		if v := os.Getenv("AIP_CAEP_" + upper + "_JWKS_URL"); v != "" {
+			prof.JWKSURL = v
+		}
+		if v := os.Getenv("AIP_CAEP_" + upper + "_AUDIENCE"); v != "" {
+			prof.Audience = v
+		}
+		// Google is opt-in (RISC, not full CAEP); Entra/Okta are
+		// on whenever their tenant/domain is configured.
+		if prof.Name == "google" && os.Getenv("AIP_CAEP_GOOGLE_ENABLED") != "true" {
+			continue
+		}
+		idpVerifiers[prof.Name] = idpcaep.NewVerifier(prof)
+		log.Printf("idp caep: %s issuer %s", prof.Name, prof.Issuer)
+	}
+
 	// SVID rotation watcher (v0.4d): when attesting via SPIRE, watch
 	// the agent's X.509 context stream in the background and log
 	// rotations, so a long-lived session survives SVID rotation.
@@ -517,15 +557,11 @@ func main() {
 		}
 	}
 
-	// Idempotency (v1.1): in server mode with Postgres, replay
-	// records live in the shared idempotency_keys table, so a
-	// retry routed to another replica still replays; otherwise
-	// the in-memory store.
-	idemStore := idempotency.New()
-	if b, ok := db.(idempotency.Backend); ok {
-		idemStore = idempotency.NewWithBackend(b)
-		log.Printf("idempotency: shared store (postgres)")
-	}
+	// Idempotency: idemStore was wired above — Postgres-backed
+	// (idempotency.PostgresStore over pg.Querier()) when
+	// DATABASE_URL is set, otherwise nil and api.Server falls back
+	// to the in-memory store. A retry routed to another replica
+	// replays from the shared idempotency_keys table (v1.1/v1.2).
 
 	srv := &api.Server{
 		DB: db, Vault: vlt, Broker: br, PDP: pdp, Attestor: attestor,
@@ -554,6 +590,7 @@ func main() {
 		KeychainStatus:  keychainStatus,
 		Secrets:         secretRegistry,
 		Signals:         sigHub,
+		IdPCAEP:         idpVerifiers,
 		SSFSecret:       ssfSecret,
 		Registry:        toolRegistry,
 		Obs:             obs,

@@ -210,8 +210,9 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   landed); Helm PDB, liveness/readiness probes, resource limits,
   anti-affinity, rolling update. See `docs/ha.md`. Known gap at
   v1.0: idempotency store and quota counters were per-replica —
-  fixed in v1.1 (shared Postgres stores). No live multi-replica
-  K8s test yet (no cluster in the dev VM).
+  fixed in v1.1 (shared Postgres stores) and made atomic in v1.2
+  (tx lock-first reserve). No live multi-replica K8s test yet (no
+  cluster in the dev VM).
 - In-process TLS (`AIP_TLS_CERT` / `AIP_TLS_KEY`, min TLS 1.2,
   half-config is a startup fatal); behind-a-proxy mode remains the
   default. See `docs/tls.md`.
@@ -258,10 +259,26 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   Workload API — cross-host hop attestation needs a SPIRE
   server-side query (follow-up). See `docs/chain.md`.
 
-## v1.2 (next)
+## v1.2 — done 2026-12-05
+
+- Postgres quota reserve: short transaction under a per-tenant
+  advisory lock, exact ceilings across replicas (a
+  single-statement CTE cannot atomically gate two counters —
+  verified live). See `docs/ha.md`.
+- Provider-side token revocation on revoke (GitHub / Google /
+  Slack), best-effort and audited. See `docs/revocation.md`.
+- IdP CAEP receiver profiles: `POST /v1/signals/idp/{provider}`
+  accepts RS256 SETs from Entra / Okta / Google, verified
+  against the IdP JWKS. See `docs/revocation.md`.
+- Postgres-backed idempotency store (`idempotency_keys`, capped
+  at 10,000 rows), so exchange/mint retries replay on any
+  replica. See `docs/ha.md`.
+- `helm template` / `helm lint` in CI (defaults, ingress,
+  in-process TLS) and in `scripts/verify.sh`.
+
+## v1.3 (next)
 
 - Live multi-replica Kubernetes test (kill one pod, verify chain).
-- `helm template` / `helm lint` in CI.
-- Provider-side token revocation on revoke; full Cedar engine option.
-- Single-statement quota reserve (no check-then-record overrun at
-  the boundary); cross-host hop attestation via SPIRE server query.
+- Shared rate limiter + shared revocation cache.
+- Cross-host hop attestation via SPIRE server query.
+- Full Cedar engine option.

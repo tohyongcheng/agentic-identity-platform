@@ -44,6 +44,58 @@ Keep-a-Changelog style. Dates are in Asia/Singapore.
 ### Fixed
 - `openapi.yaml` now documents `POST /v1/agents/{id}/card/revoke`
   (63 paths).
+## [1.2.0] — 2026-12-05
+
+### Added
+- Quota reserve in Postgres (`store.QuotaReserve`): the broker
+  reserves quota immediately before minting, so the daily ceiling
+  is exact across replicas. Implementation is a short transaction
+  that takes `pg_advisory_xact_lock(hashtext(tenant_id))`, reads
+  both counters inside the transaction and conditionally upserts —
+  a single-statement CTE cannot atomically gate two counters (the
+  `ON CONFLICT ... WHERE` re-check only sees its own row; verified
+  live: the team counter over-counted to 12–13 at a tenant cap of
+  10). The single-statement form is kept only as a fallback for
+  queriers without transactions. Live-tested: 40 racers at cap 10
+  → exactly 10 succeed, counts exactly 10, 5/5 runs. See
+  `docs/ha.md`.
+- Provider-side token revocation on revoke: `Revoke` now also
+  revokes each revoked grant's refresh token at its upstream
+  provider — GitHub `DELETE /applications/{client_id}/token`
+  (404 = already revoked), Google `POST /oauth2.googleapis.com/revoke`,
+  Slack `POST /slack.com/api/auth.revoke`. Best-effort and audited
+  (`provider_revoke` allow/deny per grant); a provider failure
+  never fails the local revoke, and a grant with no connection, no
+  revoker, or a demo provider stays local-only. See
+  `docs/revocation.md`.
+- IdP CAEP receiver profiles (`internal/idpcaep`): `POST
+  /v1/signals/idp/{provider}` accepts RS256-signed SETs pushed by
+  Entra, Okta and Google, verified against the IdP's JWKS (cached,
+  refetched on unknown kid). Event types: CAEP session-revoked,
+  token-claims-change, credential-change; Google RISC
+  account-disabled / account-purged /
+  account-credential-change-required. A verified event revokes
+  through the broker (no re-transmission); an unknown subject is
+  accepted (202) but not applied, and audited. A provider with no
+  profile configured refuses all signals. See `docs/revocation.md`.
+- Postgres-backed idempotency store (`internal/idempotency`,
+  `idempotency_keys` table): when `DATABASE_URL` is set, exchange/
+  mint retries replay on any replica, capped at 10,000 rows
+  (expired rows and the oldest rows past the cap are pruned on
+  Put). The in-memory store remains the default without Postgres.
+  Live-tested cross-replica. See `docs/ha.md`.
+- `helm template` and `helm lint` in CI (defaults, ingress-enabled
+  and in-process-TLS renders) and in `scripts/verify.sh` (skipped
+  when helm is not installed). Helm 3.18.0 verified locally.
+
+### Changed
+- Version 1.2.0 (`internal/observability.Version`, Helm chart,
+  `openapi.yaml` (63 paths), README).
+- `openapi.yaml` gains `POST /v1/signals/idp/{provider}`.
+- Quota counters and the idempotency store are no longer
+  per-replica when Postgres is configured; the v1.0 known gaps in
+  `docs/ha.md` are closed for the Postgres deployment. The
+  in-memory/file deployment keeps the old per-process behaviour.
 
 ## [1.0.0] — 2026-12-05
 

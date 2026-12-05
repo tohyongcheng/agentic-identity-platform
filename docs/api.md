@@ -1,9 +1,10 @@
-# API completeness (v1.0)
+# API completeness (v1.2)
 
-Full spec: `openapi.yaml` (OpenAPI 3.1, 41 paths). CI validates that
+Full spec: `openapi.yaml` (OpenAPI 3.1, 63 paths). CI validates that
 it parses and that it has at least 40 paths — the spec is
 hand-maintained, so the check catches drift into invalid YAML
-(two pre-existing YAML errors were fixed in v1.0).
+(two pre-existing YAML errors were fixed in v1.0). v1.2 adds
+`POST /v1/signals/idp/{provider}` (IdP CAEP receiver).
 
 ## Cursor pagination
 
@@ -29,12 +30,12 @@ or lease. Only 200s are stored; step-up 202s and errors are never
 replayed. Keys live 24h; the store caps at 10,000 entries (oldest
 evicted first).
 
-**Shared store (v1.1):** with `DATABASE_URL` set, the store is
+**Shared store (v1.1/v1.2):** with `DATABASE_URL` set, the store is
 Postgres (`idempotency_keys`, first-writer-wins, 24h TTL, expired
-rows pruned on write) and a retry that lands on a *different*
-replica replays byte-identically instead of minting again. In
-local mode (no Postgres) the store is still in-process memory
-(10,000-entry cap, oldest evicted first). A Postgres backend
+rows pruned on write, 10,000-row cap) and a retry that lands on a
+*different* replica replays byte-identically instead of minting
+again. In local mode (no Postgres) the store is still in-process
+memory (10,000-entry cap, oldest evicted first). A Postgres backend
 error is fail-open on replay only: the call proceeds and mints
 normally (see `docs/ha.md`).
 
@@ -63,12 +64,25 @@ normally (see `docs/ha.md`).
   step-up call is still quota-checked — an approval is not a quota
   exemption.
 - Quota counters are shared in Postgres in server mode
-  (`daily_quotas`, see `docs/ha.md`) and reset at UTC midnight;
-  in local mode they are in-process and a restart resets the day's
-  counts (fail-open on quota only — every other decision still
-  fails closed). The check-then-record race can overrun a quota by
-  at most the number of exchanges in flight at the boundary; a
-  single-statement reserve is a v1.2 item.
+  (`quota_counts`, atomic reserve — see `docs/ha.md`) and reset at
+  UTC midnight; in local mode they are in-process and a restart
+  resets the day's counts (fail-open on quota only — every other
+  decision still fails closed). With Postgres the reserve is a
+  short transaction under a per-tenant advisory lock, so the
+  ceiling is exact across replicas (v1.2).
+
+## IdP CAEP receiver (v1.2)
+
+`POST /v1/signals/idp/{provider}` — accepts a signed Security
+Event Token pushed by an identity provider acting as an SSF
+transmitter (Entra, Okta, Google). The SET is RS256-signed by the
+IdP and verified against its JWKS; no session auth is needed
+because the SET is the auth. A verified event revokes through the
+broker (session-revoked with a session id revokes that session;
+other events revoke the user); an unknown subject is accepted
+(202) but not applied. A provider with no profile configured
+refuses all signals (401). See `docs/revocation.md` for the
+per-IdP setup.
 
 ## CLI
 

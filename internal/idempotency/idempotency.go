@@ -5,12 +5,10 @@
 // drop must never create a second live credential.
 //
 // Scope and limits, stated honestly:
-//   - The default store is in-process memory. In server mode with
-//     Postgres, the store is backed by the shared Postgres table
-//     (see Backend; v1.1): every replica replays from the same
-//     table, so a retry routed to a different replica still
-//     replays instead of minting twice. In local/laptop mode the
-//     in-memory backend is used (single process — already shared).
+//   - The in-memory store (MemoryStore) is in-process. A
+//     multi-replica deployment must use the Postgres-backed store
+//     (PostgresStore, v1.2) so a retry replays on any replica;
+//     see docs/ha.md.
 //   - Only successful (200) responses are stored. Step-up 202s and
 //     errors are never replayed: a 202 means "get approval, then
 //     retry with approval_id", and replaying it would swallow the
@@ -51,75 +49,27 @@ type entry struct {
 	storedAt time.Time
 }
 
-// memoryBackend is the in-process Backend.
-type memoryBackend struct {
+// Store is the idempotency-key store interface. MemoryStore is the
+// in-process implementation; PostgresStore (postgres.go) is the
+// shared implementation for multi-replica deployments.
+type Store interface {
+	// Get returns the stored response for key, if still within TTL.
+	Get(key string) (status int, body []byte, ok bool)
+	// Put stores a successful response for key.
+	Put(key string, status int, body []byte)
+}
+
+// MemoryStore is a thread-safe in-process idempotency-key store.
+type MemoryStore struct {
 	mu      sync.Mutex
 	entries map[string]*entry
 	order   []string // insertion order, for eviction
 }
 
-func newMemoryBackend() *memoryBackend { return &memoryBackend{entries: map[string]*entry{}} }
+var _ Store = (*MemoryStore)(nil)
 
-func (b *memoryBackend) Get(key string) (int, []byte, bool, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	e, found := b.entries[key]
-	if !found {
-		return 0, nil, false, nil
-	}
-	if time.Since(e.storedAt) > TTL {
-		delete(b.entries, key)
-		return 0, nil, false, nil
-	}
-	out := make([]byte, len(e.body))
-	copy(out, e.body)
-	return e.status, out, true, nil
-}
-
-func (b *memoryBackend) Put(key string, status int, body []byte) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if _, exists := b.entries[key]; exists {
-		return nil // first writer wins
-	}
-	b.order = append(b.order, key)
-	for len(b.order) > MaxEntries {
-		oldest := b.order[0]
-		b.order = b.order[1:]
-		delete(b.entries, oldest)
-	}
-	cp := make([]byte, len(body))
-	copy(cp, body)
-	b.entries[key] = &entry{status: status, body: cp, storedAt: time.Now()}
-	return nil
-}
-
-func (b *memoryBackend) Len() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return len(b.entries)
-}
-
-// Store is a thread-safe idempotency-key store over a Backend.
-type Store struct {
-	backend Backend
-	mem     *memoryBackend // non-nil only for the default store (Len)
-}
-
-// New returns a Store over the in-memory backend.
-func New() *Store {
-	m := newMemoryBackend()
-	return &Store{backend: m, mem: m}
-}
-
-// NewWithBackend returns a Store over the given Backend. A nil
-// backend falls back to the in-memory backend.
-func NewWithBackend(b Backend) *Store {
-	if b == nil {
-		return New()
-	}
-	return &Store{backend: b}
-}
+// New returns an empty MemoryStore.
+func New() *MemoryStore { return &MemoryStore{entries: map[string]*entry{}} }
 
 // Key scopes a client key to one endpoint and tenant. The tenant is
 // part of the key so a key from tenant A can never replay tenant B's
@@ -129,27 +79,42 @@ func Key(endpoint, tenantID, clientKey string) string {
 }
 
 // Get returns the stored response for key, if it is still within TTL.
-// A backend error is treated as a miss (fail-open on replay only:
-// the caller mints a fresh token rather than failing the call).
-func (s *Store) Get(key string) (status int, body []byte, ok bool) {
-	status, body, ok, _ = s.backend.Get(key)
-	return status, body, ok
-}
-
-// Put stores a successful response for key. A backend error is
-// swallowed: the response was already delivered to the caller, and
-// a failed record must not fail the call (the next retry simply
-// mints again — the same behaviour as the pre-v1.1 store losing a
-// record on restart).
-func (s *Store) Put(key string, status int, body []byte) {
-	_ = s.backend.Put(key, status, body)
-}
-
-// Len returns the number of stored entries (for tests /
-// observability). For a non-memory backend it returns -1.
-func (s *Store) Len() int {
-	if s.mem == nil {
-		return -1
+func (s *MemoryStore) Get(key string) (status int, body []byte, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, found := s.entries[key]
+	if !found {
+		return 0, nil, false
 	}
-	return s.mem.Len()
+	if time.Since(e.storedAt) > TTL {
+		delete(s.entries, key)
+		return 0, nil, false
+	}
+	out := make([]byte, len(e.body))
+	copy(out, e.body)
+	return e.status, out, true
+}
+
+// Put stores a successful response for key.
+func (s *MemoryStore) Put(key string, status int, body []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.entries[key]; !exists {
+		s.order = append(s.order, key)
+		for len(s.order) > MaxEntries {
+			oldest := s.order[0]
+			s.order = s.order[1:]
+			delete(s.entries, oldest)
+		}
+	}
+	cp := make([]byte, len(body))
+	copy(cp, body)
+	s.entries[key] = &entry{status: status, body: cp, storedAt: time.Now()}
+}
+
+// Len returns the number of stored entries (for tests / observability).
+func (s *MemoryStore) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.entries)
 }
