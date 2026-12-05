@@ -6,7 +6,8 @@
 //	         127.0.0.1:8080 only, personal tenant, local vault key from
 //	         the OS keychain where available. See docs/laptop.md.
 //
-// Env: AIP_ADDR, AIP_DATA_DIR, AIP_MASTER_KEY (hex 32B), AIP_DEV_LOGIN,
+// Env: AIP_ADDR, PORT (Railway / PaaS: honoured when AIP_ADDR is unset —
+// see resolveAddr), AIP_DATA_DIR, AIP_MASTER_KEY (hex 32B), AIP_DEV_LOGIN,
 // AIP_SESSION_SECRET, AIP_GATEWAY_KEY, AIP_TEAM_SERVER (local audit sync),
 // AIP_OIDC_ISSUER / AIP_OIDC_CLIENT_ID / AIP_OIDC_CLIENT_SECRET,
 // AIP_GITHUB_CLIENT_ID/SECRET, AIP_GOOGLE_CLIENT_ID/SECRET,
@@ -29,6 +30,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -56,9 +58,34 @@ func env(k, def string) string {
 	return def
 }
 
+// resolveAddr picks the listen address. Precedence:
+//  1. an explicit --addr / AIP_ADDR (always wins),
+//  2. $PORT, set by Railway and other PaaS hosts (server mode binds
+//     :$PORT, local mode binds 127.0.0.1:$PORT so laptop mode stays
+//     localhost-only — see docs/laptop.md),
+//  3. the :8080 / 127.0.0.1:8080 defaults.
+//
+// A non-numeric $PORT is ignored (falls back to 8080) rather than
+// failing the whole server on a bad platform value.
+func resolveAddr(mode, addrFlag string) string {
+	if addrFlag != "" {
+		return addrFlag
+	}
+	port := "8080"
+	if p := os.Getenv("PORT"); p != "" {
+		if _, err := strconv.Atoi(p); err == nil {
+			port = p
+		}
+	}
+	if mode == "local" {
+		return "127.0.0.1:" + port
+	}
+	return ":" + port
+}
+
 func main() {
 	mode := flag.String("mode", env("AIP_MODE", "server"), "server | local")
-	addr := flag.String("addr", env("AIP_ADDR", ""), "listen address (default :8080 server, 127.0.0.1:8080 local)")
+	addr := flag.String("addr", env("AIP_ADDR", ""), "listen address (default: $PORT if set, else :8080 server, 127.0.0.1:8080 local)")
 	dataDir := flag.String("data-dir", env("AIP_DATA_DIR", ""), "data directory")
 	flag.Parse()
 
@@ -74,11 +101,7 @@ func main() {
 		}
 	}
 	if *addr == "" {
-		if *mode == "local" {
-			*addr = "127.0.0.1:8080"
-		} else {
-			*addr = ":8080"
-		}
+		*addr = resolveAddr(*mode, "")
 	}
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		log.Fatal(err)

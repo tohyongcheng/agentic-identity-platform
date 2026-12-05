@@ -1,0 +1,10 @@
+# Files Railway should not upload / build from.
+# (Docker's own build context is governed by .dockerignore if one is
+# added; this file keeps secrets, local state and large artefacts out
+# of Railway deployments.)
+.git/
+data/
+.env
+*.tar.gz
+verification/evidence/
+node_modules/
