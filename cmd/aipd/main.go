@@ -30,12 +30,20 @@ func main() {
 	if *dataDir == "" {
 		*dataDir = filepath.Join(home, ".aip", "data")
 	}
-	// Build the server binary path: aipd is built alongside `server`
-	// in the same module; prefer a sibling `server` binary, else run
-	// via `go run` is not used in production — require the binary.
-	serverBin := filepath.Join(filepath.Dir(os.Args[0]), "server")
-	if _, err := os.Stat(serverBin); err != nil {
-		// Fall back: assume `server` is on PATH.
+	// Find the server binary: a sibling `server` (or `aip-server`) next
+	// to this executable, resolved via os.Executable() so it works
+	// regardless of how aipd was invoked. Fall back to PATH.
+	exe, _ := os.Executable()
+	dir := filepath.Dir(exe)
+	serverBin := ""
+	for _, name := range []string{"server", "aip-server"} {
+		cand := filepath.Join(dir, name)
+		if _, err := os.Stat(cand); err == nil {
+			serverBin = cand
+			break
+		}
+	}
+	if serverBin == "" {
 		serverBin = "server"
 	}
 	cmd := exec.Command(serverBin, "--mode=local", "--addr="+*addr, "--data-dir="+*dataDir)
