@@ -82,9 +82,40 @@ cloud provider is honestly "not configured".
 - Cloud: rotation is performed by the cloud's automatic rotation
   service or the operator; `Rotate` returns an honest
   "not implemented" error rather than faking it.
-- Master-key / DEK rotation in the built-in vault is **not**
-  implemented in v0.1 (see `docs/enterprise-readiness.md`); rotate
-  at the secret level instead.
+
+## Key rotation and per-team DEKs (v0.4e)
+
+The built-in vault now seals each team's refresh tokens under a
+**per-team data encryption key (DEK)**, itself wrapped (envelope
+encryption, AES-256-GCM) under the master key. Team isolation is
+cryptographic, not just a `team_id` check: a token sealed under
+team A cannot be decrypted by team B, even if the caller holds a
+copy of the ciphertext — see `TestVaultCrossTeamDecryptionFails`.
+
+- Ciphertext format (v0.4e): `"aipv2:" + base64(version || nonce || ct)`.
+  The bare-base64 format from v0.1–v0.3 is **rejected** — those
+  ciphertexts were in-process-only demo data, never persisted
+  across versions in a supported deployment.
+- `EncryptRefreshFor(tenantID, teamID, value)` / `DecryptRefreshFor`
+  are team-scoped. The broker tries the agent's team, then the
+  grant user's team, then an explicit tenant-level fallback (for
+  connections sealed before teams existed).
+- `RotateTeamDEK(tenantID, teamID)` retires the current DEK
+  version; old versions stay decryptable until the leases they
+  protect expire. No restart.
+- `RotateMasterKey(newKey)` re-wraps **every** DEK under the new
+  master key, no restart, and rolls back (restores the previous
+  master) if any re-wrap fails.
+- `ShredTeamKeys` / `ShredTenantKeys` delete the DEK material —
+  crypto-shredding: every ciphertext under that team/tenant becomes
+  permanently undecryptable, even with a full database copy.
+
+API (Tenant Admin / SecOps only, audited as `key_rotate` /
+`key_shred`, key material never returned or logged):
+
+- `POST /v1/keys/rotate` — `{"tenant_id","team_id","kind":"team-dek"|"master","new_master_key"}`.
+  Rotating a scope that has no DEK yet creates version 1.
+- `POST /v1/keys/shred` — `{"tenant_id","team_id","scope":"team"|"tenant"}`.
 
 ## Break-glass
 

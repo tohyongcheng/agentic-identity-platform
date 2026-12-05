@@ -14,6 +14,7 @@ import (
 
 	"github.com/tohyongcheng/agentic-identity-platform/internal/approvals"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/attest"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/chain"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
@@ -150,6 +151,10 @@ type ExchangeResult struct {
 	Obligations []string `json:"obligations,omitempty"`
 	Provider    string   `json:"provider"`
 	Demo        bool     `json:"demo"` // true when the demo provider minted this token
+	// EffectivePermissions is the intersection of every hop's live
+	// grant permissions (spec §6, P6): the scopes this token was
+	// actually minted with. Never broader than any hop's grant.
+	EffectivePermissions []string `json:"effective_permissions,omitempty"`
 }
 
 var (
@@ -213,9 +218,21 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 		b.audit(grant, req, "exchange", "deny", "grant_expired")
 		return nil, ErrGrantExpired
 	}
-	if len(req.ActChain) > 3 {
-		return nil, errors.New("delegation depth exceeds maximum (3)")
+	// Sub-agent chain verification (v0.4e, spec §6/P6): the broker
+	// verifies the act_chain itself — it is never trusted from the
+	// caller. Every hop must be a real, live grant for the same user
+	// and tenant, the leaf must be this grant's agent, depth must
+	// be within the tenant's configured maximum, and the effective
+	// permission is the intersection of every hop's permissions.
+	tenant, _ := b.DB.Tenant(grant.TenantID)
+	verified, err := chain.Verify(b.DB, tenant, grant, req.ActChain, now)
+	if err != nil {
+		b.audit(grant, req, "exchange", "deny", "chain verification failed: "+err.Error())
+		return nil, err
 	}
+	// Every audit record carries the full verified chain, including
+	// for direct calls (a one-hop chain: the grant's agent).
+	req.ActChain = verified.Agents
 	agent, ok := b.DB.Agent(grant.AgentID)
 	if !ok || agent.Suspended {
 		return nil, ErrAgentSuspended
@@ -319,12 +336,27 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 	var refresh string
 	if conn != nil && conn.EncryptedRefresh != "" {
 		var err error
-		refresh, err = b.Vault.DecryptRefresh(conn.TenantID, conn.EncryptedRefresh)
+		// Team-scoped decrypt (v0.4e): try the agent's team, then
+		// the grant user's team. A ciphertext sealed under any
+		// other team's DEK fails both — team isolation is
+		// cryptographic. Tenant-level ciphertexts (sealed before
+		// teams existed, or with no team scope) fall back to the
+		// tenant-level key as an explicit, separate step.
+		teamIDs := []string{agent.TeamID}
+		if u, ok := b.DB.User(grant.UserID); ok && u.TeamID != "" && u.TeamID != agent.TeamID {
+			teamIDs = append(teamIDs, u.TeamID)
+		}
+		refresh, err = b.Vault.DecryptRefreshFor(conn.TenantID, teamIDs, conn.EncryptedRefresh)
+		if err != nil {
+			refresh, err = b.Vault.DecryptRefresh(conn.TenantID, conn.EncryptedRefresh)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("vault decrypt failed: %w", err)
 		}
 	}
-	token, expiresIn, err := prov.Mint(refresh, grant.Permissions, req.Audience)
+	// Mint with the chain's effective (intersected) permissions, not
+	// the root grant's alone: a sub-agent can only narrow.
+	token, expiresIn, err := prov.Mint(refresh, verified.EffectivePermissions, req.Audience)
 	if err != nil {
 		return nil, fmt.Errorf("provider %s mint failed: %w", providerName, err)
 	}
@@ -344,6 +376,7 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 	return &ExchangeResult{
 		AccessToken: token, TokenType: "Bearer", ExpiresIn: expiresIn,
 		Audience: req.Audience, Provider: providerName, Demo: providerName == "demo",
+		EffectivePermissions: verified.EffectivePermissions,
 	}, nil
 }
 

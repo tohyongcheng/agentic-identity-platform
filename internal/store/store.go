@@ -29,6 +29,10 @@ type Tenant struct {
 	Name      string    `json:"name"`
 	Slug      string    `json:"slug"`
 	CreatedAt time.Time `json:"created_at"`
+	// MaxDelegationDepth is the per-tenant sub-agent delegation depth
+	// limit (spec §6, v0.4e). 0 = spec default (3); the chain package
+	// clamps to [1, 10]. Persisted in Postgres (v0.4e).
+	MaxDelegationDepth int `json:"max_delegation_depth,omitempty"`
 }
 
 type Team struct {

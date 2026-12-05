@@ -111,8 +111,10 @@ var _ Store = (*PostgresStore)(nil)
 // MigrationDDL is the v1 schema. Idempotent (IF NOT EXISTS).
 const MigrationDDL = `
 CREATE TABLE IF NOT EXISTS tenants (
-  id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT UNIQUE, created_at TIMESTAMPTZ NOT NULL
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT UNIQUE, created_at TIMESTAMPTZ NOT NULL,
+  max_delegation_depth INT NOT NULL DEFAULT 0
 );
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS max_delegation_depth INT NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS teams (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), name TEXT NOT NULL
 );
@@ -289,27 +291,27 @@ func (s *PostgresStore) PutTenant(t *Tenant) error {
 		return errNil("tenant")
 	}
 	return s.q.Exec(s.ctx(),
-		`INSERT INTO tenants (id, name, slug, created_at) VALUES ($1,$2,$3,$4)
-		 ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, slug=EXCLUDED.slug, created_at=EXCLUDED.created_at`,
-		t.ID, t.Name, t.Slug, t.CreatedAt)
+		`INSERT INTO tenants (id, name, slug, created_at, max_delegation_depth) VALUES ($1,$2,$3,$4,$5)
+		 ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, slug=EXCLUDED.slug, created_at=EXCLUDED.created_at, max_delegation_depth=EXCLUDED.max_delegation_depth`,
+		t.ID, t.Name, t.Slug, t.CreatedAt, t.MaxDelegationDepth)
 }
 
 func (s *PostgresStore) Tenant(id string) (*Tenant, bool) {
-	row, err := s.q.QueryRow(s.ctx(), `SELECT id, name, slug, created_at FROM tenants WHERE id=$1`, id)
+	row, err := s.q.QueryRow(s.ctx(), `SELECT id, name, slug, created_at, max_delegation_depth FROM tenants WHERE id=$1`, id)
 	if err != nil {
 		return nil, false
 	}
-	return &Tenant{ID: strVal(row, "id"), Name: strVal(row, "name"), Slug: strVal(row, "slug"), CreatedAt: timeVal(row, "created_at")}, true
+	return &Tenant{ID: strVal(row, "id"), Name: strVal(row, "name"), Slug: strVal(row, "slug"), CreatedAt: timeVal(row, "created_at"), MaxDelegationDepth: intVal(row, "max_delegation_depth")}, true
 }
 
 func (s *PostgresStore) ListTenants() []*Tenant {
-	rows, err := s.q.Query(s.ctx(), `SELECT id, name, slug, created_at FROM tenants ORDER BY id`)
+	rows, err := s.q.Query(s.ctx(), `SELECT id, name, slug, created_at, max_delegation_depth FROM tenants ORDER BY id`)
 	if err != nil {
 		return nil
 	}
 	var out []*Tenant
 	for _, row := range rows {
-		out = append(out, &Tenant{ID: strVal(row, "id"), Name: strVal(row, "name"), Slug: strVal(row, "slug"), CreatedAt: timeVal(row, "created_at")})
+		out = append(out, &Tenant{ID: strVal(row, "id"), Name: strVal(row, "name"), Slug: strVal(row, "slug"), CreatedAt: timeVal(row, "created_at"), MaxDelegationDepth: intVal(row, "max_delegation_depth")})
 	}
 	return out
 }
