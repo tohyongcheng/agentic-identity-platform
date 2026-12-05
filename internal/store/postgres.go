@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -102,6 +103,13 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 // PostgresStore is a Store backed by Postgres.
 type PostgresStore struct {
 	q RowQuerier
+	// auditMu serialises AuditAppendErr within this process so the
+	// per-tenant chain head is read and the next event inserted
+	// atomically from this replica's point of view. Multi-replica
+	// deployments must additionally serialise on the database
+	// (e.g. pg_advisory_xact_lock per tenant); see docs/audit.md.
+	auditMu  sync.Mutex
+	exporter AuditExporter
 }
 
 func NewPostgresStoreWithQuerier(q RowQuerier) *PostgresStore { return &PostgresStore{q: q} }
@@ -169,8 +177,26 @@ CREATE TABLE IF NOT EXISTS audit (
   tenant_id TEXT NOT NULL, actor TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',
   act_chain JSONB NOT NULL DEFAULT '[]', grant_id TEXT NOT NULL DEFAULT '',
   action TEXT NOT NULL, tool TEXT NOT NULL DEFAULT '', destination TEXT NOT NULL DEFAULT '',
-  decision TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
+  decision TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+  chain_seq BIGINT NOT NULL DEFAULT 0, prev_hash TEXT NOT NULL DEFAULT '',
+  hash TEXT NOT NULL DEFAULT '', permission_set TEXT NOT NULL DEFAULT '',
+  token_expires_at TIMESTAMPTZ, approver TEXT NOT NULL DEFAULT '',
+  arguments JSONB NOT NULL DEFAULT '{}', data_classification TEXT NOT NULL DEFAULT ''
 );
+-- Hash-chain columns for databases created before v0.4c.
+ALTER TABLE audit ADD COLUMN IF NOT EXISTS chain_seq BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE audit ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit ADD COLUMN IF NOT EXISTS hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit ADD COLUMN IF NOT EXISTS permission_set TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit ADD COLUMN IF NOT EXISTS token_expires_at TIMESTAMPTZ;
+ALTER TABLE audit ADD COLUMN IF NOT EXISTS approver TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit ADD COLUMN IF NOT EXISTS arguments JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE audit ADD COLUMN IF NOT EXISTS data_classification TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS audit_anchors (
+  tenant_id TEXT PRIMARY KEY, anchor_hash TEXT NOT NULL, anchor_seq BIGINT NOT NULL DEFAULT 0,
+  pruned_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE tenants ADD COLUMN IF NOT EXISTS audit_retention_days INT NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, tenant_id TEXT NOT NULL,
   user_id TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
@@ -273,6 +299,47 @@ func jsonArg(v any) string {
 	return string(b)
 }
 
+func int64Val(m map[string]any, k string) int64 {
+	switch v := m[k].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	default:
+		return 0
+	}
+}
+
+func timePtrVal(m map[string]any, k string) *time.Time {
+	t := timeVal(m, k)
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
+func mapVal(m map[string]any, k string) map[string]any {
+	var out map[string]any
+	switch v := m[k].(type) {
+	case string:
+		_ = json.Unmarshal([]byte(v), &out)
+	case []byte:
+		_ = json.Unmarshal(v, &out)
+	case map[string]any:
+		out = v
+	}
+	return out
+}
+
+func nullTimePtr(t *time.Time) any {
+	if t == nil || t.IsZero() {
+		return nil
+	}
+	return *t
+}
+
 func nullTime(t time.Time) any {
 	if t.IsZero() {
 		return nil
@@ -289,27 +356,27 @@ func (s *PostgresStore) PutTenant(t *Tenant) error {
 		return errNil("tenant")
 	}
 	return s.q.Exec(s.ctx(),
-		`INSERT INTO tenants (id, name, slug, created_at) VALUES ($1,$2,$3,$4)
-		 ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, slug=EXCLUDED.slug, created_at=EXCLUDED.created_at`,
-		t.ID, t.Name, t.Slug, t.CreatedAt)
+		`INSERT INTO tenants (id, name, slug, created_at, audit_retention_days) VALUES ($1,$2,$3,$4,$5)
+		 ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, slug=EXCLUDED.slug, created_at=EXCLUDED.created_at, audit_retention_days=EXCLUDED.audit_retention_days`,
+		t.ID, t.Name, t.Slug, t.CreatedAt, t.AuditRetentionDays)
 }
 
 func (s *PostgresStore) Tenant(id string) (*Tenant, bool) {
-	row, err := s.q.QueryRow(s.ctx(), `SELECT id, name, slug, created_at FROM tenants WHERE id=$1`, id)
+	row, err := s.q.QueryRow(s.ctx(), `SELECT id, name, slug, created_at, audit_retention_days FROM tenants WHERE id=$1`, id)
 	if err != nil {
 		return nil, false
 	}
-	return &Tenant{ID: strVal(row, "id"), Name: strVal(row, "name"), Slug: strVal(row, "slug"), CreatedAt: timeVal(row, "created_at")}, true
+	return &Tenant{ID: strVal(row, "id"), Name: strVal(row, "name"), Slug: strVal(row, "slug"), CreatedAt: timeVal(row, "created_at"), AuditRetentionDays: intVal(row, "audit_retention_days")}, true
 }
 
 func (s *PostgresStore) ListTenants() []*Tenant {
-	rows, err := s.q.Query(s.ctx(), `SELECT id, name, slug, created_at FROM tenants ORDER BY id`)
+	rows, err := s.q.Query(s.ctx(), `SELECT id, name, slug, created_at, audit_retention_days FROM tenants ORDER BY id`)
 	if err != nil {
 		return nil
 	}
 	var out []*Tenant
 	for _, row := range rows {
-		out = append(out, &Tenant{ID: strVal(row, "id"), Name: strVal(row, "name"), Slug: strVal(row, "slug"), CreatedAt: timeVal(row, "created_at")})
+		out = append(out, &Tenant{ID: strVal(row, "id"), Name: strVal(row, "name"), Slug: strVal(row, "slug"), CreatedAt: timeVal(row, "created_at"), AuditRetentionDays: intVal(row, "audit_retention_days")})
 	}
 	return out
 }
@@ -734,6 +801,12 @@ func (s *PostgresStore) Lease(id string) (*Lease, bool) {
 }
 
 // --- audit ---
+//
+// Audit events are hash-chained per tenant (spec §11, v0.4c).
+// AuditAppendErr reads the tenant's current chain head (latest
+// inserted event), assigns Seq/PrevHash/Hash, and inserts. The
+// per-process auditMu serialises this read-then-write; see the
+// struct comment for the multi-replica caveat.
 
 func (s *PostgresStore) AuditAppend(e *AuditEvent) {
 	if e == nil {
@@ -751,34 +824,173 @@ func (s *PostgresStore) AuditAppendErr(e *AuditEvent) error {
 	if e == nil {
 		return errors.New("audit event must not be nil")
 	}
-	return s.q.Exec(s.ctx(),
-		`INSERT INTO audit (id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-		e.ID, e.Timestamp, e.TenantID, e.Actor, e.Subject, jsonArg(e.ActChain), e.GrantID, e.Action, e.Tool, e.Destination, e.Decision, e.Detail)
+	s.auditMu.Lock()
+	defer s.auditMu.Unlock()
+	// Chain head: the latest inserted event for this tenant. If
+	// everything was pruned, the anchor table holds the last
+	// pruned hash (and its sequence).
+	var head string
+	var seq int64 = 1
+	if got := s.auditListLocked(e.TenantID, 1); len(got) > 0 {
+		head = got[0].Hash
+		seq = got[0].Seq + 1
+	} else if row, err := s.q.QueryRow(s.ctx(),
+		`SELECT anchor_hash, anchor_seq FROM audit_anchors WHERE tenant_id=$1`, e.TenantID); err == nil {
+		head = strVal(row, "anchor_hash")
+		seq = int64Val(row, "anchor_seq") + 1
+		if head == "" {
+			seq = 1
+		}
+	}
+	e.Arguments = RedactArguments(e.Arguments)
+	e.Seq = seq
+	e.PrevHash = head
+	e.Hash = ComputeAuditHash(e)
+	if err := s.q.Exec(s.ctx(),
+		`INSERT INTO audit (id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail,
+		 chain_seq, prev_hash, hash, permission_set, token_expires_at, approver, arguments, data_classification)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+		e.ID, e.Timestamp, e.TenantID, e.Actor, e.Subject, jsonArg(e.ActChain), e.GrantID, e.Action, e.Tool, e.Destination, e.Decision, e.Detail,
+		e.Seq, e.PrevHash, e.Hash, e.PermissionSet, nullTimePtr(e.TokenExpiresAt), e.Approver, jsonArg(e.Arguments), e.DataClassification); err != nil {
+		return err
+	}
+	if s.exporter != nil {
+		_ = s.exporter.Export(e)
+	}
+	return nil
 }
 
-func (s *PostgresStore) AuditList(tenantID string, limit int) []*AuditEvent {
+func (s *PostgresStore) auditListLocked(tenantID string, limit int) []*AuditEvent {
+	// Same query as AuditList; split out so AuditAppendErr can reuse
+	// it while holding auditMu (AuditList itself does not lock).
 	if limit <= 0 {
 		limit = 100
 	}
 	var rows []map[string]any
 	var err error
 	if tenantID == "" {
-		rows, err = s.q.Query(s.ctx(), `SELECT id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail FROM audit ORDER BY seq DESC LIMIT $1`, limit)
+		rows, err = s.q.Query(s.ctx(), `SELECT id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail, chain_seq, prev_hash, hash, permission_set, token_expires_at, approver, arguments, data_classification FROM audit ORDER BY seq DESC LIMIT $1`, limit)
 	} else {
-		rows, err = s.q.Query(s.ctx(), `SELECT id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail FROM audit WHERE tenant_id=$1 ORDER BY seq DESC LIMIT $2`, tenantID, limit)
+		rows, err = s.q.Query(s.ctx(), `SELECT id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail, chain_seq, prev_hash, hash, permission_set, token_expires_at, approver, arguments, data_classification FROM audit WHERE tenant_id=$1 ORDER BY seq DESC LIMIT $2`, tenantID, limit)
 	}
 	if err != nil {
 		return nil
 	}
 	var out []*AuditEvent
 	for _, row := range rows {
-		out = append(out, &AuditEvent{ID: strVal(row, "id"), Timestamp: timeVal(row, "ts"), TenantID: strVal(row, "tenant_id"),
-			Actor: strVal(row, "actor"), Subject: strVal(row, "subject"), ActChain: strSliceVal(row, "act_chain"),
-			GrantID: strVal(row, "grant_id"), Action: strVal(row, "action"), Tool: strVal(row, "tool"),
-			Destination: strVal(row, "destination"), Decision: strVal(row, "decision"), Detail: strVal(row, "detail")})
+		out = append(out, auditEventFromRow(row))
 	}
 	return out
+}
+
+func auditEventFromRow(row map[string]any) *AuditEvent {
+	return &AuditEvent{ID: strVal(row, "id"), Timestamp: timeVal(row, "ts"), TenantID: strVal(row, "tenant_id"),
+		Actor: strVal(row, "actor"), Subject: strVal(row, "subject"), ActChain: strSliceVal(row, "act_chain"),
+		GrantID: strVal(row, "grant_id"), Action: strVal(row, "action"), Tool: strVal(row, "tool"),
+		Destination: strVal(row, "destination"), Decision: strVal(row, "decision"), Detail: strVal(row, "detail"),
+		Seq: int64Val(row, "chain_seq"), PrevHash: strVal(row, "prev_hash"), Hash: strVal(row, "hash"),
+		PermissionSet: strVal(row, "permission_set"), TokenExpiresAt: timePtrVal(row, "token_expires_at"),
+		Approver: strVal(row, "approver"), Arguments: mapVal(row, "arguments"),
+		DataClassification: strVal(row, "data_classification")}
+}
+
+func (s *PostgresStore) AuditList(tenantID string, limit int) []*AuditEvent {
+	return s.auditListLocked(tenantID, limit)
+}
+
+// AuditVerify verifies a tenant's hash chain ("" = all tenants) and
+// returns its head hash and event count.
+func (s *PostgresStore) AuditVerify(tenantID string) (string, int, error) {
+	s.auditMu.Lock()
+	defer s.auditMu.Unlock()
+	verify := func(t string) (string, int, error) {
+		events := s.auditListLocked(t, 10000)
+		anchor := ""
+		if row, err := s.q.QueryRow(s.ctx(),
+			`SELECT anchor_hash FROM audit_anchors WHERE tenant_id=$1`, t); err == nil {
+			anchor = strVal(row, "anchor_hash")
+		}
+		head, err := VerifyAuditChain(events, anchor)
+		return head, len(events), err
+	}
+	if tenantID == "" {
+		rows, err := s.q.Query(s.ctx(), `SELECT DISTINCT tenant_id FROM audit`)
+		if err != nil {
+			return "", 0, err
+		}
+		var head string
+		total := 0
+		for _, row := range rows {
+			h, n, err := verify(strVal(row, "tenant_id"))
+			if err != nil {
+				return "", 0, err
+			}
+			head, total = h, total+n
+		}
+		return head, total, nil
+	}
+	return verify(tenantID)
+}
+
+// AuditPrune deletes a tenant's events older than before, recording
+// the retention anchor (hash + sequence of the last pruned event) so
+// the remaining chain still verifies.
+func (s *PostgresStore) AuditPrune(tenantID string, before time.Time) (int, error) {
+	s.auditMu.Lock()
+	defer s.auditMu.Unlock()
+	rows, err := s.q.Query(s.ctx(),
+		`SELECT hash, chain_seq FROM audit WHERE tenant_id=$1 AND ts < $2 ORDER BY chain_seq DESC LIMIT 1`, tenantID, before)
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	anchorHash := strVal(rows[0], "hash")
+	anchorSeq := int64Val(rows[0], "chain_seq")
+	// Count in Go from the chained list: the fake querier does not
+	// filter on ts, so a SQL COUNT would over-count there.
+	count := 0
+	for _, e := range s.auditListLocked(tenantID, 10000) {
+		if e.Timestamp.Before(before) {
+			count++
+		}
+	}
+	// The anchor only applies when the prune removed a prefix of
+	// the chain: the first retained event (smallest Seq) must link
+	// to it, or nothing is retained at all. Pruning a suffix (a
+	// backdated event appended late) leaves the genesis intact.
+	needsAnchor := true
+	var minRetainedSeq int64 = -1
+	for _, e := range s.auditListLocked(tenantID, 10000) {
+		if !e.Timestamp.Before(before) {
+			if minRetainedSeq < 0 || e.Seq < minRetainedSeq {
+				minRetainedSeq = e.Seq
+			}
+		}
+	}
+	if minRetainedSeq >= 0 {
+		needsAnchor = minRetainedSeq == anchorSeq+1
+	}
+	if err := s.q.Exec(s.ctx(),
+		`DELETE FROM audit WHERE tenant_id=$1 AND ts < $2`, tenantID, before); err != nil {
+		return 0, err
+	}
+	if needsAnchor {
+		if err := s.q.Exec(s.ctx(),
+			`INSERT INTO audit_anchors (tenant_id, anchor_hash, anchor_seq) VALUES ($1,$2,$3)
+			 ON CONFLICT (tenant_id) DO UPDATE SET anchor_hash=EXCLUDED.anchor_hash, anchor_seq=EXCLUDED.anchor_seq, pruned_at=now()`,
+			tenantID, anchorHash, anchorSeq); err != nil {
+			return 0, err
+		}
+	}
+	return count, nil
+}
+
+func (s *PostgresStore) SetAuditExporter(exp AuditExporter) {
+	s.auditMu.Lock()
+	defer s.auditMu.Unlock()
+	s.exporter = exp
 }
 
 // Save is a no-op: Postgres writes are immediate (each Put is an

@@ -43,18 +43,19 @@ queued for the next attempt. Nothing is lost on failure.
 ```
 
 Auth: `Authorization: Bearer <AIP_SYNC_TOKEN>` or the gateway key
-(`X-AIP-Gateway-Key`). Response: `{accepted, duplicates}`.
+(`X-AIP-Gateway-Key`). Response: `{accepted, duplicates, rejected}`.
 Events already present (same ID) count as duplicates and are not
 stored again.
 
-## Honest limits (v0.3)
+## Honest limits (v0.3, updated v0.4c)
 
-- Transport + dedupe only. Events are not signed and the log is
-  not hash-chained — a compromised laptop could forge events.
-  Signed audit (hash chain / WORM) is a v1.0 item.
+- Events are hash-chained per tenant since v0.4c: the receiver
+  verifies each incoming event's hash standalone and rejects
+  tampered events (`rejected` in the response); accepted events are
+  re-chained locally. The source instance remains authoritative for
+  its own chain. See `docs/audit.md`.
 - The receiver stores events as received; it does not verify the
   sender's tenant membership beyond the shared sync token. Use a
-  per-tenant token when that matters, or wait for the v1.0 signed
-  audit work.
+  per-tenant token when that matters.
 - No backfill UI yet: pending counts and last error are in
   `/v1/audit/sync/status` and the server log.

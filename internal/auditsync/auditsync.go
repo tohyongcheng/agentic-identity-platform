@@ -12,10 +12,11 @@
 // cannot double-count. Events are never modified in transit; the
 // sync payload is the events as stored.
 //
-// Tamper note: this is transport + dedupe, not a signed hash chain.
-// A signed, hash-chained audit log is a v1.0 item (spec §13). Until
-// then, local audit is authoritative on the device and the team
-// server is a copy; do not treat a synced copy as tamper-proof.
+// Tamper note: events are hash-chained per tenant (v0.4c, spec
+// §11). A synced copy is verified standalone on receipt and then
+// re-chained locally; the source instance remains authoritative
+// for its own chain. A copy whose hash does not recompute is
+// rejected, never stored.
 package auditsync
 
 import (

@@ -34,6 +34,22 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   no live API calls claimed). See
   `docs/adapters/modal-vercel-cloudflare-microsandbox.md`.
 
+## v0.4c — done (this branch)
+
+- Signed hash-chained audit (spec §11): per-tenant SHA-256 chain
+  (`seq`/`prev_hash`/`hash`, assigned by `AuditAppend` in both
+  stores), `GET /v1/audit/verify` (409 names the first broken
+  link), retention pruning with an anchor (`POST /v1/audit/prune`,
+  per-tenant schedule, default 90 days), and audit-record
+  completeness (permission set, token expiry, approver, redacted
+  arguments, data classification). SIEM export: file (JSONL) and
+  webhook sinks (`AIP_SIEM_FILE` / `AIP_SIEM_WEBHOOK_URL`),
+  best-effort, `POST /v1/audit/export-now` as the recovery path;
+  audit-sync verifies incoming hashes and rejects tampered events.
+  See `docs/audit.md`. Not yet: WORM store, key-based signing,
+  SSF/CAEP (v0.4d), multi-replica chain serialisation (needs a DB
+  advisory lock).
+
 ## v0.4 — in progress
 
 - OpenTelemetry observability (this branch): OTEL SDK, OTLP/HTTP
@@ -69,6 +85,7 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
 
 ## v1.0
 
-- SSF/CAEP real-time revocation, signed audit (hash-chained/WORM).
+- SSF/CAEP real-time revocation, WORM store + key-based audit signing
+  (hash chain itself is done in v0.4c).
 - Secure Enclave / TPM-backed local keys.
 - Conformance suite for adapters; signed releases; LTS.

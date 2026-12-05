@@ -13,6 +13,11 @@ import (
 	"time"
 )
 
+// DefaultAuditRetentionDays is the platform-default audit retention
+// schedule (spec §11): events older than this are pruned by
+// retention, unless the tenant sets its own AuditRetentionDays.
+const DefaultAuditRetentionDays = 90
+
 type Role string
 
 const (
@@ -29,6 +34,11 @@ type Tenant struct {
 	Name      string    `json:"name"`
 	Slug      string    `json:"slug"`
 	CreatedAt time.Time `json:"created_at"`
+	// AuditRetentionDays is the tenant's audit retention schedule
+	// (spec §11): events older than this are pruned by retention.
+	// 0 = platform default (90 days). The chain anchor of the last
+	// pruned event is kept, so pruning never breaks verification.
+	AuditRetentionDays int `json:"audit_retention_days,omitempty"`
 }
 
 type Team struct {
@@ -166,18 +176,49 @@ type Approval struct {
 }
 
 type AuditEvent struct {
-	ID          string    `json:"id"`
-	Timestamp   time.Time `json:"timestamp"`
-	TenantID    string    `json:"tenant_id"`
-	Actor       string    `json:"actor"` // agent SPIFFE ID or user email
-	Subject     string    `json:"subject,omitempty"`
-	ActChain    []string  `json:"act_chain,omitempty"`
-	GrantID     string    `json:"grant_id,omitempty"`
-	Action      string    `json:"action"` // exchange, mint, revoke, policy_allow, policy_deny, login, gateway_call
-	Tool        string    `json:"tool,omitempty"`
-	Destination string    `json:"destination,omitempty"`
-	Decision    string    `json:"decision"`
-	Detail      string    `json:"detail,omitempty"`
+	ID        string    `json:"id"`
+	Timestamp time.Time `json:"timestamp"`
+	TenantID  string    `json:"tenant_id"`
+	Actor     string    `json:"actor"` // agent SPIFFE ID or user email
+	Subject   string    `json:"subject,omitempty"`
+	ActChain  []string  `json:"act_chain,omitempty"`
+	GrantID   string    `json:"grant_id,omitempty"`
+	// PermissionSet is the named permission set the call was made
+	// under (spec §6/§11). TokenExpiresAt is the expiry of the token
+	// minted by this call, when one was minted.
+	PermissionSet  string     `json:"permission_set,omitempty"`
+	TokenExpiresAt *time.Time `json:"token_expires_at,omitempty"`
+	// Approver is the human who released a stepped-up call (spec §7).
+	Approver string `json:"approver,omitempty"`
+	// Arguments are the call's arguments, redacted for logging
+	// (secret-looking keys become "[redacted]").
+	Arguments map[string]any `json:"arguments,omitempty"`
+	// DataClassification of the target data, when the caller knows it.
+	DataClassification string `json:"data_classification,omitempty"`
+	Action             string `json:"action"` // exchange, mint, revoke, policy_allow, policy_deny, login, gateway_call
+	Tool               string `json:"tool,omitempty"`
+	Destination        string `json:"destination,omitempty"`
+	Decision           string `json:"decision"`
+	Detail             string `json:"detail,omitempty"`
+	// Hash chain (spec §11, v0.4c): per-tenant, append-only.
+	// Seq is the per-tenant chain sequence (1-based). PrevHash is
+	// the Hash of the previous event for this tenant ("" for the
+	// genesis event, or the retention anchor after a prune). Hash is
+	// SHA-256 over the canonical event (see ComputeAuditHash).
+	// AuditAppend assigns all three; callers must never set them.
+	Seq      int64  `json:"seq,omitempty"`
+	PrevHash string `json:"prev_hash,omitempty"`
+	Hash     string `json:"hash,omitempty"`
+}
+
+// AuditExporter receives a copy of every audit event after it is
+// chained and stored, for near-real-time SIEM export (spec §11).
+// Export must never fail the call that produced the event: a sink
+// error is reported to the caller of AuditAppendErr / counted by the
+// server, never returned as the event's own error. Sinks are
+// implemented in internal/audit.
+type AuditExporter interface {
+	Export(event *AuditEvent) error
 }
 
 type Session struct {
@@ -206,6 +247,13 @@ type DB struct {
 	Approvals   map[string]*Approval   `json:"approvals,omitempty"`
 	// Dynamic machine secrets: leaseID -> secret (in-memory only, never persisted).
 	Leases map[string]*Lease `json:"-"`
+	// auditAnchors[tenantID] is the Hash of the last event removed
+	// by retention pruning ("" = nothing pruned). The first retained
+	// event links to it, so pruning never breaks chain verification.
+	auditAnchors map[string]string `json:"-"`
+	// auditExporter, when set, receives every chained event for
+	// SIEM export. Set via SetAuditExporter; never persisted.
+	auditExporter AuditExporter `json:"-"`
 }
 
 type Lease struct {
@@ -222,7 +270,8 @@ func New(path string) *DB {
 	return &DB{path: path,
 		Tenants: map[string]*Tenant{}, Teams: map[string]*Team{}, Users: map[string]*User{},
 		Agents: map[string]*Agent{}, Grants: map[string]*Grant{}, Connections: map[string]*Connection{},
-		Policies: map[string]*Policy{}, Sessions: map[string]*Session{}, Approvals: map[string]*Approval{}, Leases: map[string]*Lease{}}
+		Policies: map[string]*Policy{}, Sessions: map[string]*Session{}, Approvals: map[string]*Approval{}, Leases: map[string]*Lease{},
+		auditAnchors: map[string]string{}}
 }
 
 func (db *DB) Save() error {
@@ -287,17 +336,184 @@ func (db *DB) Load() error {
 	}
 	if tmp.Audit != nil {
 		db.Audit = tmp.Audit
+		// Anchors are not persisted (unexported field). Derive
+		// them: the first retained event per tenant links to its
+		// anchor when its PrevHash is set and it is not genesis.
+		if db.auditAnchors == nil {
+			db.auditAnchors = map[string]string{}
+		}
+		seen := map[string]bool{}
+		for _, e := range db.Audit {
+			if !seen[e.TenantID] {
+				seen[e.TenantID] = true
+				if e.PrevHash != "" {
+					db.auditAnchors[e.TenantID] = e.PrevHash
+				}
+			}
+		}
 	}
 	return nil
 }
 
 func (db *DB) AuditAppend(e *AuditEvent) {
+	db.chainAndAppend(e)
+}
+
+// chainAndAppend chains an event into its tenant's hash chain
+// (assigning Seq, PrevHash and Hash), stores it, and hands a copy
+// to the SIEM exporter, if one is configured. Export failure never
+// fails the append: the event is already stored, and the failure is
+// only visible to the caller through AuditExportError (the server
+// counts it as a metric). Events are never modified in place by the
+// exporter: it receives a shallow copy.
+func (db *DB) chainAndAppend(e *AuditEvent) {
+	if e == nil {
+		return
+	}
 	db.mu.Lock()
-	defer db.mu.Unlock()
+	if db.auditAnchors == nil {
+		db.auditAnchors = map[string]string{}
+	}
+	// Find this tenant's chain head: the last event for the tenant,
+	// or the retention anchor when everything was pruned.
+	var head string
+	var seq int64 = 1
+	for i := len(db.Audit) - 1; i >= 0; i-- {
+		if db.Audit[i].TenantID == e.TenantID {
+			head = db.Audit[i].Hash
+			seq = db.Audit[i].Seq + 1
+			break
+		}
+	}
+	if head == "" {
+		head = db.auditAnchors[e.TenantID]
+		if head != "" {
+			// Pruned chain: sequence continues past the anchor.
+			// The anchor's own sequence is not stored in memory,
+			// so keep Seq monotonic from the retained events: the
+			// first event after a prune takes Seq 1 only when no
+			// events were ever retained; otherwise the stored
+			// events already carry their Seq. When the slice holds
+			// no events for the tenant but an anchor exists, the
+			// next Seq is 1 and VerifyAuditChain accepts it as the
+			// post-prune start (see anchor handling there).
+			seq = 1
+		}
+	}
+	e.Arguments = RedactArguments(e.Arguments)
+	e.Seq = seq
+	e.PrevHash = head
+	e.Hash = ComputeAuditHash(e)
 	db.Audit = append(db.Audit, e)
 	if len(db.Audit) > 10000 {
+		// Truncation (in-memory cap) removes the oldest events
+		// across tenants. Record the anchor for each tenant whose
+		// oldest event is dropped, so its chain still verifies.
+		dropped := db.Audit[:len(db.Audit)-10000]
+		for _, d := range dropped {
+			// Dropped is oldest-first, so the last dropped event
+			// for a tenant is the newest one removed: the anchor.
+			db.auditAnchors[d.TenantID] = d.Hash
+		}
 		db.Audit = db.Audit[len(db.Audit)-10000:]
 	}
+	exporter := db.auditExporter
+	db.mu.Unlock()
+	if exporter != nil {
+		_ = exporter.Export(e)
+	}
+}
+
+// SetAuditExporter installs the SIEM exporter called after every
+// chained audit event. Nil disables export.
+func (db *DB) SetAuditExporter(exp AuditExporter) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.auditExporter = exp
+}
+
+// AuditVerify verifies a tenant's hash chain and returns its head
+// hash and event count. tenantID "" verifies every tenant's chain
+// (admin view) and returns the head of the last chain checked.
+func (db *DB) AuditVerify(tenantID string) (string, int, error) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	if tenantID == "" {
+		tenants := map[string]bool{}
+		for _, e := range db.Audit {
+			tenants[e.TenantID] = true
+		}
+		var head string
+		total := 0
+		for t := range tenants {
+			h, n, err := db.verifyTenantLocked(t)
+			if err != nil {
+				return "", 0, err
+			}
+			head, total = h, total+n
+		}
+		return head, total, nil
+	}
+	return db.verifyTenantLocked(tenantID)
+}
+
+func (db *DB) verifyTenantLocked(tenantID string) (string, int, error) {
+	var events []*AuditEvent
+	for _, e := range db.Audit {
+		if e.TenantID == tenantID {
+			events = append(events, e)
+		}
+	}
+	anchor := ""
+	if db.auditAnchors != nil {
+		anchor = db.auditAnchors[tenantID]
+	}
+	head, err := VerifyAuditChain(events, anchor)
+	return head, len(events), err
+}
+
+// AuditPrune deletes a tenant's events older than before, keeping
+// the retention anchor (the hash of the last pruned event) so the
+// remaining chain still verifies. It returns the number pruned.
+func (db *DB) AuditPrune(tenantID string, before time.Time) (int, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.auditAnchors == nil {
+		db.auditAnchors = map[string]string{}
+	}
+	kept := db.Audit[:0]
+	pruned := 0
+	var anchor string
+	var lastPrunedSeq int64
+	for _, e := range db.Audit {
+		if e.TenantID == tenantID && e.Timestamp.Before(before) {
+			pruned++
+			anchor = e.Hash // append order: last one wins
+			lastPrunedSeq = e.Seq
+			continue
+		}
+		kept = append(kept, e)
+	}
+	if pruned > 0 {
+		// The anchor only applies when the prune removed a
+		// prefix of the chain: the first retained event must
+		// link to it (its Seq is the last pruned Seq + 1), or
+		// nothing is retained at all. Pruning a suffix (a
+		// backdated event appended late) leaves the genesis
+		// intact, and no anchor is needed.
+		needsAnchor := true
+		for _, e := range kept {
+			if e.TenantID == tenantID {
+				needsAnchor = e.Seq == lastPrunedSeq+1
+				break
+			}
+		}
+		if needsAnchor {
+			db.auditAnchors[tenantID] = anchor
+		}
+	}
+	db.Audit = kept
+	return pruned, nil
 }
 
 func (db *DB) AuditList(tenantID string, limit int) []*AuditEvent {

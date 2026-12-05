@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 )
 
 // FakeQuerier is an in-memory RowQuerier for tests. It records every
@@ -40,7 +41,7 @@ func (f *FakeQuerier) log(dst *[]string, query string, args []any) {
 
 func (f *FakeQuerier) tableFor(query string) string {
 	q := strings.ToLower(query)
-	for _, t := range []string{"tenants", "teams", "users", "agents", "grants", "connections", "policies", "audit", "sessions", "leases", "approvals"} {
+	for _, t := range []string{"tenants", "teams", "users", "agents", "grants", "connections", "policies", "audit_anchors", "audit", "sessions", "leases", "approvals"} {
 		if strings.Contains(q, "into "+t+" ") || strings.Contains(q, "from "+t+" ") || strings.Contains(q, "from "+t+"\n") {
 			return t
 		}
@@ -64,8 +65,25 @@ func (f *FakeQuerier) Exec(ctx context.Context, query string, args ...any) error
 	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "CREATE") {
 		return nil
 	}
+	// ALTER TABLE: accept, no state (columns are not modelled).
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "ALTER") {
+		return nil
+	}
 	table := f.tableFor(query)
-	if table == "" || !strings.Contains(strings.ToUpper(query), "INSERT") {
+	if table == "" {
+		return nil
+	}
+	// DELETE: remove rows matching the store's WHERE filters
+	// (tenant_id=$1, and ts < $2 for audit retention pruning).
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "DELETE") {
+		for id, row := range f.Tables[table] {
+			if f.rowMatchesDelete(row, query, args) {
+				delete(f.Tables[table], id)
+			}
+		}
+		return nil
+	}
+	if !strings.Contains(strings.ToUpper(query), "INSERT") {
 		return nil
 	}
 	// Parse column list between first '(' and ')'.
@@ -87,10 +105,39 @@ func (f *FakeQuerier) Exec(ctx context.Context, query string, args ...any) error
 	}
 	id, _ := row["id"].(string)
 	if id == "" {
+		// Tables keyed by tenant_id (audit_anchors) have no id column.
+		id, _ = row["tenant_id"].(string)
+	}
+	if id == "" {
 		return fmt.Errorf("fake querier: insert without id")
 	}
 	f.Tables[table][id] = row
 	return nil
+}
+
+// rowMatchesDelete applies the DELETE filters the store emits:
+// tenant_id=$1, and ts < $2 for audit retention pruning.
+func (f *FakeQuerier) rowMatchesDelete(row map[string]any, query string, args []any) bool {
+	q := strings.ToLower(query)
+	if strings.Contains(q, "tenant_id=$1") && len(args) > 0 {
+		if fmt.Sprint(row["tenant_id"]) != fmt.Sprint(args[0]) {
+			return false
+		}
+	}
+	if strings.Contains(q, "ts < $2") && len(args) > 1 {
+		ts, ok := row["ts"].(time.Time)
+		if !ok {
+			return false
+		}
+		before, ok := args[1].(time.Time)
+		if !ok {
+			return false
+		}
+		if !ts.Before(before) {
+			return false
+		}
+	}
+	return true
 }
 
 func (f *FakeQuerier) filterRows(table string, query string, args []any) []map[string]any {
@@ -134,7 +181,7 @@ func (f *FakeQuerier) filterRows(table string, query string, args []any) []map[s
 	// LIMIT handling: last arg when query contains LIMIT. For
 	// audit (ORDER BY seq DESC) the limit applies after the
 	// newest-first reversal, which Query does below.
-	if strings.Contains(q, "order by seq desc") {
+	if strings.Contains(q, "order by seq desc") || strings.Contains(q, "order by chain_seq desc") {
 		return rows
 	}
 	if strings.Contains(q, "limit") && len(args) > 0 {
@@ -195,7 +242,7 @@ func (f *FakeQuerier) Query(ctx context.Context, query string, args ...any) ([]m
 		return nil, fmt.Errorf("fake querier: unknown table in %q", query)
 	}
 	rows := f.filterRows(table, query, args)
-	if strings.Contains(strings.ToLower(query), "order by seq desc") {
+	if strings.Contains(strings.ToLower(query), "order by seq desc") || strings.Contains(strings.ToLower(query), "order by chain_seq desc") {
 		// Reverse to emulate newest-first audit ordering.
 		for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
 			rows[i], rows[j] = rows[j], rows[i]
