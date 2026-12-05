@@ -69,7 +69,8 @@ See the test files for the full list; headline coverage:
   gateway call to a local test server (token injected upstream,
   redacted in response) → audit → revoke → exchange/gateway
   denied. Negative E2E: wrong audience, expired grant,
-  cross-tenant, revoked user, step-up, budget exceeded,
+  cross-tenant, revoked user, step-up (202 → approve → resume
+  exactly once → second resume refused), budget exceeded,
   Northflank not-configured. Laptop E2E: the real `aipd`/server
   binary in `--mode=local` on localhost. Secrets E2E: store →
   broker read → lease → gateway use → rotate → revoke →

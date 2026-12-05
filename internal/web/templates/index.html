@@ -13,6 +13,7 @@
 <nav>
 <button class="tab active" onclick="show('platform')">Platform controls</button>
 <button class="tab" onclick="show('user')">User controls</button>
+<button class="tab" onclick="show('approvals')">Approvals</button>
 <button class="tab" onclick="show('demo')">Demo: exchange &amp; gateway</button>
 </nav>
 <main>
@@ -49,6 +50,12 @@
 <p><small>Refresh tokens are envelope-encrypted in the vault and never returned by the API. Demo provider mints clearly-labelled <code>demo_at_…</code> tokens.</small></p></div>
 <div class="card"><h3>My activity</h3><pre id="my-activity"></pre></div>
 </div>
+</section>
+<section id="approvals" class="pane hidden">
+<h2>Approval inbox</h2>
+<p>High-impact calls the policy stepped up for human approval. Each approval binds one call — agent, grant, tool, exact arguments and destination — and expires in 15 minutes. Critical actions (delete / grant access / security change / bulk export) need two distinct approvers. You cannot approve a call made on your own behalf.</p>
+<button onclick="loadApprovals()">Refresh inbox</button>
+<div id="approvals-list"></div>
 </section>
 <section id="demo" class="pane hidden">
 <h2>Demo: token exchange &amp; gateway call</h2>

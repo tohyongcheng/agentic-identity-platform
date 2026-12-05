@@ -148,8 +148,22 @@ CREATE TABLE IF NOT EXISTS policies (
   agent_id TEXT NOT NULL DEFAULT '', allowed_tools JSONB NOT NULL DEFAULT '[]',
   allowed_hosts JSONB NOT NULL DEFAULT '[]', denied_tools JSONB NOT NULL DEFAULT '[]',
   high_impact_tools JSONB NOT NULL DEFAULT '[]', max_calls_per_session INT NOT NULL DEFAULT 0,
+  single_approver_critical BOOLEAN NOT NULL DEFAULT FALSE,
   enabled BOOLEAN NOT NULL DEFAULT TRUE
 );
+ALTER TABLE policies ADD COLUMN IF NOT EXISTS single_approver_critical BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), team_id TEXT NOT NULL DEFAULT '',
+  agent_id TEXT NOT NULL, user_id TEXT NOT NULL, grant_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '',
+  tool TEXT NOT NULL, action_class TEXT NOT NULL DEFAULT 'high_impact', destination TEXT NOT NULL DEFAULT '',
+  arguments JSONB NOT NULL DEFAULT '{}', session_history TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending',
+  approvals_needed INT NOT NULL DEFAULT 1, decisions JSONB NOT NULL DEFAULT '[]',
+  requested_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
+  decided_at TIMESTAMPTZ, consumed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_tenant ON approvals(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
 CREATE TABLE IF NOT EXISTS audit (
   seq BIGSERIAL PRIMARY KEY, id TEXT NOT NULL, ts TIMESTAMPTZ NOT NULL,
   tenant_id TEXT NOT NULL, actor TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',
@@ -573,10 +587,10 @@ func (s *PostgresStore) PutPolicy(p *Policy) error {
 		return errNil("policy")
 	}
 	return s.q.Exec(s.ctx(),
-		`INSERT INTO policies (id, tenant_id, name, agent_id, allowed_tools, allowed_hosts, denied_tools, high_impact_tools, max_calls_per_session, enabled)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, name=EXCLUDED.name, agent_id=EXCLUDED.agent_id, allowed_tools=EXCLUDED.allowed_tools, allowed_hosts=EXCLUDED.allowed_hosts, denied_tools=EXCLUDED.denied_tools, high_impact_tools=EXCLUDED.high_impact_tools, max_calls_per_session=EXCLUDED.max_calls_per_session, enabled=EXCLUDED.enabled`,
-		p.ID, p.TenantID, p.Name, p.AgentID, jsonArg(p.AllowedTools), jsonArg(p.AllowedHosts), jsonArg(p.DeniedTools), jsonArg(p.HighImpactTools), p.MaxCallsPerSession, p.Enabled)
+		`INSERT INTO policies (id, tenant_id, name, agent_id, allowed_tools, allowed_hosts, denied_tools, high_impact_tools, max_calls_per_session, single_approver_critical, enabled)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, name=EXCLUDED.name, agent_id=EXCLUDED.agent_id, allowed_tools=EXCLUDED.allowed_tools, allowed_hosts=EXCLUDED.allowed_hosts, denied_tools=EXCLUDED.denied_tools, high_impact_tools=EXCLUDED.high_impact_tools, max_calls_per_session=EXCLUDED.max_calls_per_session, single_approver_critical=EXCLUDED.single_approver_critical, enabled=EXCLUDED.enabled`,
+		p.ID, p.TenantID, p.Name, p.AgentID, jsonArg(p.AllowedTools), jsonArg(p.AllowedHosts), jsonArg(p.DeniedTools), jsonArg(p.HighImpactTools), p.MaxCallsPerSession, p.SingleApproverCritical, p.Enabled)
 }
 
 func policyFromRow(row map[string]any) *Policy {
@@ -584,10 +598,10 @@ func policyFromRow(row map[string]any) *Policy {
 		AgentID: strVal(row, "agent_id"), AllowedTools: strSliceVal(row, "allowed_tools"),
 		AllowedHosts: strSliceVal(row, "allowed_hosts"), DeniedTools: strSliceVal(row, "denied_tools"),
 		HighImpactTools: strSliceVal(row, "high_impact_tools"), MaxCallsPerSession: intVal(row, "max_calls_per_session"),
-		Enabled: boolVal(row, "enabled")}
+		SingleApproverCritical: boolVal(row, "single_approver_critical"), Enabled: boolVal(row, "enabled")}
 }
 
-const policyCols = `id, tenant_id, name, agent_id, allowed_tools, allowed_hosts, denied_tools, high_impact_tools, max_calls_per_session, enabled`
+const policyCols = `id, tenant_id, name, agent_id, allowed_tools, allowed_hosts, denied_tools, high_impact_tools, max_calls_per_session, single_approver_critical, enabled`
 
 func (s *PostgresStore) Policy(id string) (*Policy, bool) {
 	row, err := s.q.QueryRow(s.ctx(), `SELECT `+policyCols+` FROM policies WHERE id=$1`, id)
@@ -611,6 +625,66 @@ func (s *PostgresStore) ListPolicies(tenantID string) []*Policy {
 	var out []*Policy
 	for _, row := range rows {
 		out = append(out, policyFromRow(row))
+	}
+	return out
+}
+
+// --- step-up approvals (v0.4a) ---
+
+func approvalFromRow(row map[string]any) *Approval {
+	var args map[string]any
+	_ = json.Unmarshal([]byte(strVal(row, "arguments")), &args)
+	var decisions []ApprovalDecision
+	_ = json.Unmarshal([]byte(strVal(row, "decisions")), &decisions)
+	return &Approval{
+		ID: strVal(row, "id"), TenantID: strVal(row, "tenant_id"), TeamID: strVal(row, "team_id"),
+		AgentID: strVal(row, "agent_id"), UserID: strVal(row, "user_id"), GrantID: strVal(row, "grant_id"),
+		SessionID: strVal(row, "session_id"), Tool: strVal(row, "tool"), ActionClass: strVal(row, "action_class"),
+		Destination: strVal(row, "destination"), Arguments: args, SessionHistory: strVal(row, "session_history"),
+		Reason: strVal(row, "reason"), Status: ApprovalStatus(strVal(row, "status")),
+		ApprovalsNeeded: intVal(row, "approvals_needed"), Decisions: decisions,
+		RequestedAt: timeVal(row, "requested_at"), ExpiresAt: timeVal(row, "expires_at"),
+		DecidedAt: timeVal(row, "decided_at"), ConsumedAt: timeVal(row, "consumed_at"),
+	}
+}
+
+const approvalCols = `id, tenant_id, team_id, agent_id, user_id, grant_id, session_id, tool, action_class, destination, arguments, session_history, reason, status, approvals_needed, decisions, requested_at, expires_at, decided_at, consumed_at`
+
+func (s *PostgresStore) PutApproval(a *Approval) error {
+	if a == nil || a.ID == "" {
+		return errNil("approval")
+	}
+	return s.q.Exec(s.ctx(),
+		`INSERT INTO approvals (id, tenant_id, team_id, agent_id, user_id, grant_id, session_id, tool, action_class, destination, arguments, session_history, reason, status, approvals_needed, decisions, requested_at, expires_at, decided_at, consumed_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, team_id=EXCLUDED.team_id, agent_id=EXCLUDED.agent_id, user_id=EXCLUDED.user_id, grant_id=EXCLUDED.grant_id, session_id=EXCLUDED.session_id, tool=EXCLUDED.tool, action_class=EXCLUDED.action_class, destination=EXCLUDED.destination, arguments=EXCLUDED.arguments, session_history=EXCLUDED.session_history, reason=EXCLUDED.reason, status=EXCLUDED.status, approvals_needed=EXCLUDED.approvals_needed, decisions=EXCLUDED.decisions, requested_at=EXCLUDED.requested_at, expires_at=EXCLUDED.expires_at, decided_at=EXCLUDED.decided_at, consumed_at=EXCLUDED.consumed_at`,
+		a.ID, a.TenantID, a.TeamID, a.AgentID, a.UserID, a.GrantID, a.SessionID, a.Tool, a.ActionClass, a.Destination,
+		jsonArg(a.Arguments), a.SessionHistory, a.Reason, string(a.Status), a.ApprovalsNeeded, jsonArg(a.Decisions),
+		a.RequestedAt, a.ExpiresAt, nullTime(a.DecidedAt), nullTime(a.ConsumedAt))
+}
+
+func (s *PostgresStore) Approval(id string) (*Approval, bool) {
+	row, err := s.q.QueryRow(s.ctx(), `SELECT `+approvalCols+` FROM approvals WHERE id=$1`, id)
+	if err != nil {
+		return nil, false
+	}
+	return approvalFromRow(row), true
+}
+
+func (s *PostgresStore) ListApprovals(tenantID string) []*Approval {
+	var rows []map[string]any
+	var err error
+	if tenantID == "" {
+		rows, err = s.q.Query(s.ctx(), `SELECT `+approvalCols+` FROM approvals ORDER BY id`)
+	} else {
+		rows, err = s.q.Query(s.ctx(), `SELECT `+approvalCols+` FROM approvals WHERE tenant_id=$1 ORDER BY id`, tenantID)
+	}
+	if err != nil {
+		return nil
+	}
+	var out []*Approval
+	for _, row := range rows {
+		out = append(out, approvalFromRow(row))
 	}
 	return out
 }

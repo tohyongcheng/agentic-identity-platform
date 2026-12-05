@@ -4,7 +4,7 @@ async function j(method, path, body){
   return {status:r.status, data:d};
 }
 function show(id){ document.querySelectorAll('.pane').forEach(p=>p.classList.add('hidden')); document.getElementById(id).classList.remove('hidden');
-  document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active')); event.target.classList.add('active'); if(id==='platform') loadPlatform(); if(id==='user') loadUser(); if(id==='demo') loadAdapters(); }
+  document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active')); event.target.classList.add('active'); if(id==='platform') loadPlatform(); if(id==='user') loadUser(); if(id==='approvals') loadApprovals(); if(id==='demo') loadAdapters(); }
 async function devLogin(){ const email=document.getElementById('email').value; const r=await j('POST','/auth/dev-login',{email}); if(r.status===200){document.getElementById('who').textContent='Logged in: '+r.data.user.email+' ('+r.data.user.role+')'; loadPlatform(); loadUser();} else alert(JSON.stringify(r.data)); }
 async function logout(){ await j('POST','/auth/logout'); document.getElementById('who').textContent='Not logged in'; }
 async function loadPlatform(){
@@ -19,6 +19,27 @@ async function loadUser(){
   document.getElementById('ex-grant').value=(g.data.grants||[])[0]?.id||'';
   const a=await j('GET','/v1/agents'); document.getElementById('grant-agent').innerHTML=(a.data.agents||[]).map(x=>`<option value="${x.id}">${x.name}</option>`).join('');
   const c=await j('GET','/v1/connections'); document.getElementById('conns').innerHTML=(c.data.connections||[]).map(x=>`<div>${x.provider} <code>${x.id}</code> scopes=${(x.scopes||[]).join(',')}</div>`).join('')||'— (none — connect a demo account)';
+}
+async function loadApprovals(){
+  const a=await j('GET','/v1/approvals?status=pending');
+  const list=(a.data.approvals||[]);
+  document.getElementById('approvals-list').innerHTML=list.map(x=>{
+    const args=Object.entries(x.arguments||{}).map(([k,v])=>`${k}=${v}`).join(', ');
+    const votes=(x.decisions||[]).map(d=>`${d.approver_email} (${d.decision})`).join(', ')||'none yet';
+    return `<div class="card"><h3>${x.tool} <span class="tag">${x.action_class}</span> <span class="tag">${x.status}</span></h3>
+    <div>Agent <code>${x.agent_id}</code> · grant <code>${x.grant_id}</code> · session <code>${x.session_id}</code></div>
+    <div>Destination: <code>${x.destination}</code></div>
+    <div>Arguments: <code>${args||'—'}</code></div>
+    <div>Session history: ${x.session_history||'—'}</div>
+    <div>Reason: ${x.reason||'—'} · expires ${x.expires_at}</div>
+    <div>Approvals: ${votes} — ${x.decisions?x.decisions.length:0} of ${x.approvals_needed}</div>
+    <button onclick="decideApproval('${x.id}',true)">Approve</button>
+    <button onclick="decideApproval('${x.id}',false)">Deny</button></div>`;
+  }).join('')||'— no pending approvals';
+}
+async function decideApproval(id, approve){
+  const r=await j('POST',`/v1/approvals/${id}/${approve?'approve':'deny'}`, approve?null:{reason:'denied from UI'});
+  if(r.status!==200) alert(r.status+': '+JSON.stringify(r.data)); else loadApprovals();
 }
 async function loadAdapters(){ const a=await j('GET','/v1/adapters'); document.getElementById('adapters').innerHTML=(a.data.adapters||[]).map(x=>`<div><b>${x.runtime}</b>: ${x.isolation}<br>egress: ${x.egress_control}; attestation: ${x.attestation}; bypass: ${x.bypass_risk}</div>`).join(''); }
 async function createTenant(){ const n=document.getElementById('tn-name').value; const r=await j('POST','/v1/tenants',{name:n,slug:n.toLowerCase().replace(/\s+/g,'-')}); alert(r.status+': '+JSON.stringify(r.data)); loadPlatform(); }

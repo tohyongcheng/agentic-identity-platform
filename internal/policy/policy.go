@@ -32,6 +32,51 @@ type Result struct {
 	Reason   string   `json:"reason"`
 }
 
+// Action classes (spec §7, v0.4a). A high-impact tool is classified
+// by what it does, and the class decides the approval bar:
+//   - "delete": delete, grant access to others, change security
+//     settings, export in bulk — step-up + second approver (or deny).
+//   - "send": send (email/message/post), spend money, merge, publish
+//     — step-up, one approver.
+//   - "write": write / modify / create shares / open pull requests
+//     to external or shared destinations — step-up, one approver.
+//   - "high_impact": any other tool the policy lists as high-impact.
+func ActionClass(tool string) (class string, critical bool) {
+	t := strings.ToLower(tool)
+	for _, kw := range []string{"delete", "destroy", "export", "grant", "share", "revoke", "security", "admin", "bulk"} {
+		if strings.Contains(t, kw) {
+			return "delete", true
+		}
+	}
+	for _, kw := range []string{"send", "spend", "merge", "publish", "post", "transfer", "pay"} {
+		if strings.Contains(t, kw) {
+			return "send", false
+		}
+	}
+	for _, kw := range []string{"write", "create", "update", "modify", "edit"} {
+		if strings.Contains(t, kw) {
+			return "write", false
+		}
+	}
+	return "high_impact", false
+}
+
+// SecondApproverRequired reports whether a critical-class action
+// needs two distinct approvers under the applicable policies.
+// Default is true for critical actions; a policy may opt out for
+// its scope with SingleApproverCritical (spec §7, docs/approvals.md).
+func SecondApproverRequired(policies []*store.Policy, critical bool) bool {
+	if !critical {
+		return false
+	}
+	for _, p := range policies {
+		if p != nil && p.SingleApproverCritical {
+			return false
+		}
+	}
+	return true
+}
+
 // Evaluate returns allow/deny/step_up for one call.
 func Evaluate(policies []*store.Policy, req Request) Result {
 	var applicable []*store.Policy

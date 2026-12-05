@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tohyongcheng/agentic-identity-platform/internal/approvals"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/attest"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
@@ -61,6 +62,9 @@ type Broker struct {
 	// PDP is the policy decision point for per-call decisions.
 	// Nil means the built-in engine (policy.BuiltinPDP).
 	PDP policy.PDP
+	// Approvals is the step-up workflow service (v0.4a). Nil means a
+	// default service over DB is built lazily.
+	Approvals *approvals.Service
 	// Obs is the observability provider (nil = no-op tracing/metrics).
 	Obs *observability.Provider
 }
@@ -99,6 +103,15 @@ func (b *Broker) ReadSecret(tenantID, name string) (string, error) {
 
 func (b *Broker) obs() *observability.Provider { return b.Obs }
 
+// approvalsSvc returns the step-up service, building a default one
+// over the broker's DB when none was wired in.
+func (b *Broker) approvalsSvc() *approvals.Service {
+	if b.Approvals != nil {
+		return b.Approvals
+	}
+	return &approvals.Service{DB: b.DB, Now: b.Now, Policies: b.Policies}
+}
+
 func (b *Broker) pdp() policy.PDP {
 	if b.PDP != nil {
 		return b.PDP
@@ -121,6 +134,12 @@ type ExchangeRequest struct {
 	RequestedPermissionSet string   `json:"requested_permission_set"`
 	ActChain               []string `json:"act_chain"`
 	Tool                   string   `json:"tool"`
+	// Arguments are the exact (redacted) arguments of the call, shown
+	// to the approver when the PDP steps up. Never include secrets.
+	Arguments map[string]any `json:"arguments,omitempty"`
+	// ApprovalID resumes a call whose step-up approval was granted.
+	// Empty for a first attempt.
+	ApprovalID string `json:"approval_id,omitempty"`
 }
 
 type ExchangeResult struct {
@@ -142,6 +161,20 @@ var (
 	ErrScope          = errors.New("scope_exceeds_grant")
 	ErrPolicyDeny     = errors.New("policy_denied")
 )
+
+// StepUpError is returned when the PDP steps a call up for human
+// approval instead of allowing or denying it. The caller must get
+// the approval granted (POST /v1/approvals/{id}/approve) and then
+// retry the exchange with ApprovalID set. The approval is created
+// by the broker, so the gateway never has to build one itself.
+type StepUpError struct {
+	ApprovalID string
+	Reason     string
+}
+
+func (e *StepUpError) Error() string {
+	return "step_up_required: " + e.Reason + " (approval " + e.ApprovalID + ")"
+}
 
 // Exchange validates grant + policy, then mints a short-lived,
 // audience-bound token to the gateway only (never to the agent directly
@@ -221,7 +254,10 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 	if req.RequestedPermissionSet != "" && req.RequestedPermissionSet != grant.PermissionSet {
 		return nil, ErrScope
 	}
-	// Policy decision per call (fail closed).
+	// Policy decision per call (fail closed). When the caller carries
+	// an approved step-up approval, the PDP is not re-evaluated —
+	// the human already decided this exact call; the approval's
+	// binding is validated instead.
 	callCount := 0
 	if sess != nil {
 		callCount = sess.CallCount
@@ -230,13 +266,50 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 	if tool == "" {
 		tool = "http.fetch"
 	}
-	dec := b.pdp().Evaluate(b.Policies(grant.TenantID), policy.Request{
-		AgentID: grant.AgentID, SessionID: req.SessionID, TenantID: grant.TenantID,
-		GrantID: grant.ID, Tool: tool, Destination: req.Audience, CallCount: callCount,
-	})
-	if dec.Decision != policy.Allow {
-		b.audit(grant, req, "exchange", "deny", "policy: "+dec.Reason)
-		return nil, fmt.Errorf("%w: %s", ErrPolicyDeny, dec.Reason)
+	var approved *store.Approval
+	if req.ApprovalID != "" {
+		a, err := b.approvalsSvc().ValidateForResume(req.ApprovalID, approvals.ResumeCall{
+			AgentID: grant.AgentID, GrantID: grant.ID, SessionID: req.SessionID,
+			Tool: tool, Audience: req.Audience,
+		})
+		if err != nil {
+			b.audit(grant, req, "exchange", "deny", "approval resume refused: "+err.Error())
+			return nil, err
+		}
+		approved = a
+	} else {
+		dec := b.pdp().Evaluate(b.Policies(grant.TenantID), policy.Request{
+			AgentID: grant.AgentID, SessionID: req.SessionID, TenantID: grant.TenantID,
+			GrantID: grant.ID, Tool: tool, Destination: req.Audience, CallCount: callCount,
+		})
+		switch dec.Decision {
+		case policy.Allow:
+			// proceed below
+		case policy.StepUp:
+			// v0.4a: a step-up is a workflow, not a denial. Create a
+			// pending approval the human can release; the caller
+			// retries with its ID once approved.
+			teamID := ""
+			if agent != nil {
+				teamID = agent.TeamID
+			}
+			apr, err := b.approvalsSvc().Create(approvals.CreateRequest{
+				TenantID: grant.TenantID, TeamID: teamID, AgentID: grant.AgentID,
+				UserID: grant.UserID, GrantID: grant.ID, SessionID: req.SessionID,
+				Tool: tool, Destination: req.Audience, Arguments: req.Arguments,
+				SessionHistory: fmt.Sprintf("session %s: %d prior calls; grant %q", req.SessionID, callCount, grant.PermissionSet),
+				Reason:         dec.Reason,
+			})
+			if err != nil {
+				b.audit(grant, req, "exchange", "deny", "approval create failed: "+err.Error())
+				return nil, err
+			}
+			b.audit(grant, req, "exchange", "step_up", "approval "+apr.ID+" requested: "+dec.Reason)
+			return nil, &StepUpError{ApprovalID: apr.ID, Reason: dec.Reason}
+		default:
+			b.audit(grant, req, "exchange", "deny", "policy: "+dec.Reason)
+			return nil, fmt.Errorf("%w: %s", ErrPolicyDeny, dec.Reason)
+		}
 	}
 	conn, providerName, prov, err := b.exchangeProvider(req, grant)
 	if err != nil {
@@ -258,6 +331,14 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 	if sess != nil {
 		sess.CallCount++
 		_ = b.DB.PutSession(sess)
+	}
+	// Single use: an approved approval is consumed only after the
+	// resumed exchange has minted successfully, so a mint failure
+	// leaves the approval usable for a retry.
+	if approved != nil {
+		if err := b.approvalsSvc().Consume(approved); err != nil {
+			return nil, err
+		}
 	}
 	b.audit(grant, req, "exchange", "allow", "provider="+providerName+" audience="+req.Audience)
 	return &ExchangeResult{

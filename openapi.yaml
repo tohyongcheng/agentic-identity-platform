@@ -36,6 +36,8 @@ paths:
                 requested_permission_set: {type: string}
                 act_chain: {type: array, items: {type: string}}
                 tool: {type: string, example: http.fetch}
+                arguments: {type: object, description: "exact call arguments; secret-valued keys are stored as [redacted] in any approval created"}
+                approval_id: {type: string, description: "resume a step-up-approved call (v0.4a)"}
       responses:
         "200":
           description: Minted token (to the gateway only)
@@ -51,6 +53,7 @@ paths:
                   provider: {type: string}
                   demo: {type: boolean, description: "true when the demo provider minted this token"}
         "403": {description: "Denied: grant_revoked | grant_expired | audience_not_granted | scope_exceeds_grant | policy_denied"}
+        "202": {description: "Step-up: {step_up_required: true, approval_id, reason} — get it approved, then retry with approval_id (v0.4a)"}
   /v1/mint:
     post:
       summary: Mint a short-lived dynamic machine secret (lease, shown once)
@@ -82,6 +85,55 @@ paths:
                 id: {type: string}
                 reason: {type: string}
       responses: {"200": {description: "{revoked: <count affected>}"}}
+  /v1/approvals:
+    get:
+      summary: Approval inbox — pending step-up approvals, role-scoped (v0.4a, see docs/approvals.md)
+      parameters:
+        - {name: status, in: query, schema: {type: string, enum: [pending, approved, denied, expired, consumed]}}
+        - {name: grant_id, in: query, schema: {type: string}}
+      responses: {"200": {description: "{approvals: [Approval]}"}}
+    post:
+      summary: Open a step-up approval manually (the normal path is automatic: a PDP step-up returns 202 with approval_id)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [grant_id, tool]
+              properties:
+                grant_id: {type: string}
+                session_id: {type: string}
+                tool: {type: string, example: email.send}
+                audience: {type: string, example: api.github.com}
+                arguments: {type: object, description: "exact call arguments; secret-valued keys are stored as [redacted]"}
+                expires_in_minutes: {type: integer, example: 15, description: "0 = default 15 minutes"}
+      responses: {"201": {description: "Approval (pending)"}}
+  /v1/approvals/{id}:
+    get:
+      summary: Get one approval
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses: {"200": {description: Approval}, "404": {description: "no such approval"}}
+  /v1/approvals/{id}/approve:
+    post:
+      summary: Approve — one approver's vote; critical actions need two distinct approvers
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses: {"200": {description: "Approval (approved, or still pending awaiting the second approver)"}, "403": {description: "self-approval or wrong role"}, "409": {description: "already decided or already voted"}, "410": {description: "expired"}}
+  /v1/approvals/{id}/deny:
+    post:
+      summary: Deny — one denial ends the approval immediately
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: {type: string}
+      responses: {"200": {description: "Approval (denied)"}, "403": {description: "self-approval or wrong role"}, "409": {description: "already decided"}, "410": {description: "expired"}}
   /v1/gateway/call:
     post:
       summary: Gateway proxy call — policy check, exchange, inject token, redact response
@@ -101,7 +153,9 @@ paths:
                 url: {type: string}
                 tool: {type: string}
                 placeholder: {type: string, example: oa_cred_demo_xxx}
-      responses: {"200": {description: "{status, body (token redacted), demo}"}}
+                arguments: {type: object, description: "exact call arguments for the approval record"}
+                approval_id: {type: string, description: "resume a step-up-approved call (v0.4a)"}
+      responses: {"200": {description: "{status, body (token redacted), demo}"}, "202": {description: "Step-up: {step_up_required: true, approval_id, reason}"}}
   /v1/tenants:
     get: {summary: List tenants, responses: {"200": {description: ok}}}
     post: {summary: Create tenant (Tenant Admin / SecOps), responses: {"201": {description: created}}}
