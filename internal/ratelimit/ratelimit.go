@@ -66,26 +66,46 @@ func Resolve(scope Scope, configured ...Limit) Limit {
 	return out
 }
 
+// Limiter is the rate-limit seam. The in-process Limiter is the
+// local-mode default; PostgresLimiter and RedisLimiter implement
+// the same interface over a shared store, so a per-agent ceiling
+// is enforced across replicas instead of per replica (v1.3, spec
+// §10/§13). Allow must be atomic: two replicas racing on the last
+// token must not both succeed. Remaining is advisory (a read, not
+// a reservation) and may be approximate on shared backends.
+type Limiter interface {
+	Allow(key string, lim Limit) (bool, time.Duration)
+	Remaining(key string, lim Limit) float64
+}
+
+// Compile-time checks: every backend implements Limiter.
+var (
+	_ Limiter = (*LimiterImpl)(nil)
+)
+
 type bucket struct {
 	tokens float64
 	last   time.Time
 }
 
-// Limiter is a thread-safe token bucket per key. Keys are scoped
-// strings such as "agent:<id>" — callers build them, so the limiter
-// never has to know about tenants or grants.
-type Limiter struct {
+// LimiterImpl is a thread-safe in-process token bucket per key.
+// Keys are scoped strings such as "agent:<id>" — callers build
+// them, so the limiter never has to know about tenants or grants.
+//
+// Renamed from Limiter in v1.3 (Limiter is now the interface);
+// New still returns the in-process implementation.
+type LimiterImpl struct {
 	mu      sync.Mutex
 	buckets map[string]*bucket
 	now     func() time.Time // nil = time.Now; injectable for tests
 }
 
-// New returns an empty limiter.
-func New() *Limiter {
-	return &Limiter{buckets: map[string]*bucket{}}
+// New returns an empty in-process limiter.
+func New() *LimiterImpl {
+	return &LimiterImpl{buckets: map[string]*bucket{}}
 }
 
-func (l *Limiter) clock() time.Time {
+func (l *LimiterImpl) clock() time.Time {
 	if l.now != nil {
 		return l.now()
 	}
@@ -96,7 +116,7 @@ func (l *Limiter) clock() time.Time {
 // when the bucket is empty, plus how long to wait for one token
 // (Retry-After). The bucket refills at lim.PerMinute per minute,
 // capped at lim.Burst.
-func (l *Limiter) Allow(key string, lim Limit) (bool, time.Duration) {
+func (l *LimiterImpl) Allow(key string, lim Limit) (bool, time.Duration) {
 	if lim.PerMinute <= 0 {
 		return true, 0 // no limit configured: unlimited
 	}
@@ -132,7 +152,7 @@ func (l *Limiter) Allow(key string, lim Limit) (bool, time.Duration) {
 
 // Remaining reports how many tokens are currently available for
 // key under lim, without consuming one. Used by the status endpoint.
-func (l *Limiter) Remaining(key string, lim Limit) float64 {
+func (l *LimiterImpl) Remaining(key string, lim Limit) float64 {
 	if lim.PerMinute <= 0 {
 		return -1 // unlimited
 	}
@@ -157,7 +177,7 @@ func (l *Limiter) Remaining(key string, lim Limit) float64 {
 }
 
 // Reset clears all buckets. Tests only.
-func (l *Limiter) Reset() {
+func (l *LimiterImpl) Reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.buckets = map[string]*bucket{}

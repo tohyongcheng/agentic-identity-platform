@@ -6,6 +6,7 @@ package api
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -69,6 +70,11 @@ type Server struct {
 	PDP policy.PDP
 	// Attestor, when set, is used by the /v1/attest endpoint.
 	Attestor attest.Attestor
+	// AttestPeerToken is the bearer token accepted by
+	// POST /v1/attest/remote (v1.3 cross-host attestation). Empty
+	// means peer attestation is disabled: the endpoint answers
+	// 501. Rotate it like any shared secret; it is never logged.
+	AttestPeerToken string
 	// Signals is the SSF/CAEP hub (v0.4d); nil means no signalling.
 	Signals *signals.Hub
 	// SSFSecret is the shared HMAC secret for signing/verifying
@@ -577,6 +583,49 @@ func (s *Server) Attest(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// AttestRemote is the peer attestation endpoint (v1.3, spec §5):
+// a peer AIP server asks this server to attest a workload through
+// its local attestor, because the workload runs on this host. It
+// answers with the attestation only — SVID bytes never leave the
+// host (Attestation.SVID.Raw is json:"-"). Auth is a bearer peer
+// token (AIP_ATTEST_PEER_TOKEN); without one configured the
+// endpoint answers 501, and a wrong token answers 401.
+func (s *Server) AttestRemote(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, 405, "method_not_allowed", "POST only")
+		return
+	}
+	if s.AttestPeerToken == "" {
+		writeErr(w, 501, "peer_attestation_not_configured", "no AIP_ATTEST_PEER_TOKEN configured (see docs/attestation.md)")
+		return
+	}
+	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if r.Header.Get("Authorization") == "" || subtle.ConstantTimeCompare([]byte(token), []byte(s.AttestPeerToken)) != 1 {
+		writeErr(w, 401, "unauthorized", "invalid peer token")
+		return
+	}
+	if s.Attestor == nil {
+		writeErr(w, 501, "attestor_not_configured", "no attestor configured (AIP_ATTESTOR=local|spire, see docs/attestation.md)")
+		return
+	}
+	var body struct {
+		SPIFFEID string `json:"spiffe_id"`
+	}
+	if err := s.decode(r, &body); err != nil || body.SPIFFEID == "" {
+		writeErr(w, 400, "bad_request", "spiffe_id required")
+		return
+	}
+	at, err := s.Attestor.Attest(r.Context(), attest.AttestRequest{SPIFFEID: body.SPIFFEID})
+	if err != nil {
+		writeErr(w, 502, "attestation_failed", err.Error())
+		return
+	}
+	// Defence in depth: never hand credential material to a peer,
+	// even if a future attestor fills Raw in.
+	at.SVID.Raw = nil
+	writeJSON(w, 200, at)
+}
+
 // --- generic CRUD helpers ---
 
 func (s *Server) listTenants(w http.ResponseWriter, r *http.Request) {
@@ -1026,6 +1075,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("/v1/gateway/call", s.GatewayCall)
 	mux.HandleFunc("/v1/attest", s.Attest)
+	mux.HandleFunc("/v1/attest/remote", s.AttestRemote)
 	s.registerRegistryRoutes(mux)
 	mux.HandleFunc("/v1/secrets/rotate", s.RotateSecret)
 	mux.HandleFunc("/v1/secrets/revoke-all", s.RevokeAllSecrets)

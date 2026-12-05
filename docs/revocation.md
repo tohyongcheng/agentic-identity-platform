@@ -189,7 +189,26 @@ against generated RSA keys and a local JWKS server in tests.
 
 - No IdP CAEP receiver profiles beyond Entra/Okta/Google, and no
   IdP risk-event ingestion beyond the event types above.
-- The revocation cache is per-process: a gateway replica that
-  never receives the signal does not see it until it re-reads
-  the broker. The broker remains the source of truth for
-  `Exchange`; the cache is a fast path for replicas.
+
+## Shared revocation cache (v1.3)
+
+The in-process cache is now the local-mode backend only. In
+server mode (`DATABASE_URL` set) the hub consumer is a
+`SharedRevocationCache` (`internal/signals/shared.go`) over the
+`revocations` table: every `Broker.Revoke` records the
+revocation there, and every `Exchange` consults the cache for
+grant / session / agent / user before minting. A revoke on
+replica A is therefore honoured immediately by replica B — even
+a replica that missed the SSF signal, and even when B's own
+store still shows the subject live (proved by
+`TestRevocationCacheDeniesWithoutStoreSync`: two brokers over
+separate in-memory stores, one shared cache — B denies after A
+revokes). The cache keeps a hot in-process map of positives
+only; a miss is never cached, so a revocation that lands a
+millisecond later is still seen. A backend error fails closed
+(deny). Recording failure never fails the revoke itself — the
+store mutation already happened and is audited.
+
+It complements v1.1's shared SSF replay store and outbox (retry
+for receivers that were down): the outbox retries delivery, the
+cache is durable, queryable revocation state for replicas.

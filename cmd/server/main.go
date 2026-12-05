@@ -31,6 +31,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"encoding/base64"
 	"flag"
 	"fmt"
@@ -44,6 +45,7 @@ import (
 	"syscall"
 	"time"
 
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/adapters"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/api"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/attest"
@@ -58,6 +60,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/proof"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/ratelimit"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/registry"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/scim"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
@@ -205,7 +208,9 @@ func main() {
 	// (v1.2) shares it across replicas, so a client retry replays
 	// on any replica; the in-memory store is used otherwise.
 	var idemStore idempotency.Store
-	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+	dsn := os.Getenv("DATABASE_URL")
+	var sqlDB *sql.DB // shared-state pool for the v1.3 backends (rate limiter, revocation cache)
+	if dsn != "" {
 		pg, err := store.OpenPostgres(context.Background(), dsn)
 		if err != nil {
 			log.Fatalf("postgres store: %v", err)
@@ -213,6 +218,10 @@ func main() {
 		db = pg
 		idemStore = idempotency.NewPostgresStore(pg.Querier())
 		log.Printf("store: postgres (DATABASE_URL set)")
+		sqlDB, err = sql.Open("pgx", dsn)
+		if err != nil {
+			log.Fatalf("postgres pool: %v", err)
+		}
 	} else {
 		fileDB := store.New(filepath.Join(*dataDir, "state.json"))
 		if err := fileDB.Load(); err != nil {
@@ -344,6 +353,34 @@ func main() {
 	}
 	br.PDP = pdp
 
+	// Rate limiter selection (v1.3, spec §10/§13):
+	// AIP_RATE_LIMIT_STORE=memory|postgres|redis. Default is
+	// postgres when DATABASE_URL is set (shared across replicas —
+	// a per-agent ceiling is enforced once, not once per replica)
+	// and memory otherwise (local mode, single process). Redis
+	// needs AIP_REDIS_ADDR (default 127.0.0.1:6379).
+	switch env("AIP_RATE_LIMIT_STORE", func() string {
+		if sqlDB != nil {
+			return "postgres"
+		}
+		return "memory"
+	}()) {
+	case "memory":
+		br.RateLimiter = ratelimit.New()
+		log.Printf("rate limiter: memory (per-replica ceilings)")
+	case "postgres":
+		if sqlDB == nil {
+			log.Fatalf("AIP_RATE_LIMIT_STORE=postgres needs DATABASE_URL")
+		}
+		br.RateLimiter = ratelimit.NewPostgresLimiter(sqlDB)
+		log.Printf("rate limiter: postgres (shared across replicas)")
+	case "redis":
+		br.RateLimiter = ratelimit.NewRedisLimiter(env("AIP_REDIS_ADDR", "127.0.0.1:6379"))
+		log.Printf("rate limiter: redis (shared across replicas)")
+	default:
+		log.Fatalf("unknown rate limit store %q (memory|postgres|redis)", env("AIP_RATE_LIMIT_STORE", ""))
+	}
+
 	// DPoP proof tokens (v0.4b, spec §5): one Ed25519 keypair mints
 	// the proofs the broker issues and verifies the proofs the
 	// gateway presents. AIP_DPOP_KEY is a base64 32-byte seed for
@@ -387,6 +424,7 @@ func main() {
 	// attestation), "spire" = real SPIRE Workload API gRPC client
 	// (go-spiffe) against the agent socket.
 	var attestor attest.Attestor
+	var remoteAttestor attest.RemoteAttestor
 	switch env("AIP_ATTESTOR", "") {
 	case "":
 		// No attestation enforcement.
@@ -394,12 +432,45 @@ func main() {
 		attestor = attest.LocalAttestor{}
 	case "spire":
 		attestor = attest.NewSpireAttestorFromEnv()
+	case "spire-server":
+		// No local attestor: this replica attests only through
+		// the SPIRE server (cross-host hops, v1.3).
+		sa, err := attest.NewSpireServerAttestorFromEnv()
+		if err != nil {
+			log.Fatalf("spire-server attestor: %v", err)
+		}
+		remoteAttestor = sa
+		log.Printf("remote attestor: spire-server")
 	default:
-		log.Fatalf("unknown attestor %q (local|spire)", env("AIP_ATTESTOR", ""))
+		log.Fatalf("unknown attestor %q (local|spire|spire-server)", env("AIP_ATTESTOR", ""))
 	}
 	if attestor != nil {
 		br.Attestor = attestor
 		log.Printf("attestor: %s", attestor.Name())
+	}
+	// Remote attestor selection (v1.3, spec §5), independent of
+	// the local attestor: AIP_REMOTE_ATTESTOR=spire-server|http-peer.
+	// http-peer asks peer AIP servers (POST /v1/attest/remote) with
+	// the AIP_ATTEST_PEER_TOKEN bearer token.
+	if remoteAttestor == nil {
+		switch env("AIP_REMOTE_ATTESTOR", "") {
+		case "":
+		case "spire-server":
+			sa, err := attest.NewSpireServerAttestorFromEnv()
+			if err != nil {
+				log.Fatalf("spire-server attestor: %v", err)
+			}
+			remoteAttestor = sa
+			log.Printf("remote attestor: spire-server")
+		case "http-peer":
+			remoteAttestor = attest.NewHTTPPeerAttestor(os.Getenv("AIP_ATTEST_PEER_TOKEN"))
+			log.Printf("remote attestor: http-peer")
+		default:
+			log.Fatalf("unknown remote attestor %q (spire-server|http-peer)", env("AIP_REMOTE_ATTESTOR", ""))
+		}
+	}
+	if remoteAttestor != nil {
+		br.RemoteAttestor = remoteAttestor
 	}
 
 	// SSF/CAEP revocation signals (v0.4d): the broker transmits a
@@ -411,8 +482,21 @@ func main() {
 	// receiver refuses all signals and outbound SETs cannot be
 	// signed, so the hub still works in-process only.
 	sigHub := &signals.Hub{}
-	revCache := signals.NewRevocationCache()
-	sigHub.AddConsumer(revCache)
+	// Shared revocation cache (v1.3): with Postgres, revocations
+	// are recorded in the shared revocations table, so a revoke on
+	// one replica is honoured immediately by every other replica
+	// — even one that missed the SSF signal. Without Postgres the
+	// in-process cache is the local-mode behaviour.
+	var sharedRevocations *signals.SharedRevocationCache
+	if sqlDB != nil {
+		sharedRevocations = signals.NewSharedRevocationCache(signals.NewPostgresRevocationBackend(sqlDB))
+		br.Revocations = sharedRevocations
+		log.Printf("revocation cache: postgres (shared across replicas)")
+		sigHub.AddConsumer(sharedRevocations)
+	} else {
+		revCache := signals.NewRevocationCache()
+		sigHub.AddConsumer(revCache)
+	}
 	sigHub.AddConsumer(signals.FuncConsumer{ConsumerName: "broker", Fn: func(ctx context.Context, ev signals.Event) error {
 		_, err := br.RevokeFromSignal(ev.Subject.Kind, ev.Subject.ID, ev.Reason)
 		return err
@@ -592,6 +676,7 @@ func main() {
 		Signals:         sigHub,
 		IdPCAEP:         idpVerifiers,
 		SSFSecret:       ssfSecret,
+		AttestPeerToken: os.Getenv("AIP_ATTEST_PEER_TOKEN"),
 		Registry:        toolRegistry,
 		Obs:             obs,
 		Idempotency:     idemStore,

@@ -1,4 +1,4 @@
-# HA / multi-replica (v1.2)
+# HA / multi-replica (v1.3)
 
 ## What "HA" means here
 
@@ -14,7 +14,38 @@ story:
 | Daily quota counters (broker) | Postgres (`quota_counts`, atomic reserve, v1.2), reset UTC midnight; in-memory only in local mode | **Shared.** Ceilings are exact, not replicas × cap. |
 | Tool registry + Agent Cards | Postgres (`registry_tools`, `registry_cards`); in-memory only in local mode | **Shared.** Tools and cards survive a restart; card revocations are durable. |
 | SSF replay store + signal outbox | Postgres (`signal_replay`, `signal_outbox`); in-memory only in local mode | **Shared.** A `jti` seen by one replica is deduped by all; a down receiver is retried from the outbox by any replica. |
+| Rate-limit buckets | Postgres (`rate_limit_buckets`) or Redis, v1.3 | **Shared.** One ceiling across replicas (see below). In-process only in local mode. |
+| Revocation records | Postgres (`revocations`), v1.3 | **Shared.** A revoke on one replica denies on every other (see below). |
 | OTEL spans/metrics | OTEL exporter | Per replica, as usual. |
+
+## Shared rate limiter and revocation cache (v1.3)
+
+- **Rate limiter.** `AIP_RATE_LIMIT_STORE=postgres` (default
+  when `DATABASE_URL` is set) or `redis`
+  (`AIP_REDIS_ADDR`). Buckets live in `rate_limit_buckets`
+  (row-locked `SELECT ... FOR UPDATE` per allow) or in Redis
+  (one atomic Lua script per allow). A hijacked agent's 60/min
+  is 60/min total, not 60/min per replica. Both backends fail
+  closed on error. Local mode keeps the in-memory limiter.
+  See `docs/rate-limiting.md`.
+- **Revocation cache.** With Postgres, the SSF hub consumer is
+  a `SharedRevocationCache` over the `revocations` table:
+  `Broker.Revoke` records there and `Exchange` consults it for
+  grant / session / agent / user. A revoke on replica A denies
+  on replica B even if B missed the SSF signal or its store
+  still shows the subject live. See `docs/revocation.md`.
+
+## Multi-replica behaviour test (v1.3)
+
+`internal/multireplica` runs two fully-wired brokers against
+one Postgres (no Kubernetes — no cluster in this VM) and proves
+the shared behaviour end to end: burst 3 allows exactly 3
+exchanges in total across two replicas; a grant revoked on A is
+denied on B; a cross-host chain (one hop attested by a peer
+server over HTTP) exchanges on A, and is denied with a wrong
+peer token or no remote attestor. Live Postgres + live Redis 7
+are required (`DATABASE_URL`, `AIP_REDIS_ADDR`); the tests skip
+honestly without them.
 
 ## Audit chain: advisory lock
 
@@ -118,25 +149,20 @@ templates were validated only with Go's `text/template` parser.
 
 ## What is NOT yet HA-tested
 
-- **No live multi-replica test exists.** The advisory-lock test,
-  the quota-reserve test and the idempotency cross-replica test
-  prove serialisation against one Postgres from two clients in
-  this VM; a real two-replica Kubernetes deployment has not been
-  run here (no cluster in this VM). The first real HA deploy is the
-  live test — run it with `replicaCount: 2`, kill one pod, and watch
-  `/healthz` and the audit chain verify endpoint.
+- **No live multi-replica Kubernetes test exists.** The advisory-lock test,
+  the quota-reserve test, the idempotency cross-replica test and
+  the v1.3 multi-replica tests prove serialisation and shared state
+  against one Postgres from two clients in this VM; a real
+  two-replica Kubernetes deployment has not been run here (no
+  cluster in this VM). The first real HA deploy is the live test —
+  run it with `replicaCount: 2`, kill one pod, and watch `/healthz`
+  and the audit chain verify endpoint.
 - The in-memory backends remain the local-mode behaviour: with no
-  `DATABASE_URL` the idempotency store, quota counters, registry
-  and SSF replay/outbox are per-process, as before. That is the
-  single-binary laptop mode, not a server deployment — run server
-  mode against Postgres for shared state.
-- The rate limiter is still in-process per replica (v0.4b); a
-  burst split across replicas can exceed a per-agent ceiling by
-  up to replicas × limit. A shared limiter is a later item.
-- The revocation cache is per-process: a gateway replica that
-  never receives the signal does not see it until it re-reads
-  the broker. The broker remains the source of truth for
-  `Exchange`; the cache is a fast path for replicas.
+  `DATABASE_URL` the idempotency store, quota counters, registry,
+  SSF replay/outbox, rate limiter and revocation cache are
+  per-process, as before. That is the single-binary laptop mode,
+  not a server deployment — run server mode against Postgres for
+  shared state.
 
 ## Replica-loss test (in-process)
 

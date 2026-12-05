@@ -65,17 +65,43 @@ denial is audited with the caller's supplied chain and the reason.
   session tokens. A hop proves "this agent holds a live grant for
   this user", not "this hop is running in a live session". Per-hop
   session binding is a v1.0 item.
-- **Per-hop attestation (v1.1).** `VerifyAttested` checks each
+- **Per-hop attestation (v1.1, cross-host in v1.3).** `VerifyAttested` checks each
   hop's registered SPIFFE ID through the attestor and refuses a
   hop that cannot be attested or whose SVID is expired; the broker
-  calls it whenever an attestor is configured. Same-host only
-  with the SPIRE Workload API — a hop on another host cannot be
-  attested this way and is refused; cross-host hop attestation
-  needs a SPIRE server-side query (follow-up).
+  calls it whenever an attestor is configured. Same-host via the
+  SPIRE Workload API (v1.1); cross-host via a SPIRE server-side
+  query or HTTP peer attestation (v1.3) — see below.
 - The named `permission_set` is still checked by equality against
   the root grant. A registry of named permission sets with
   subset relations (so a child can request a strictly narrower
   named set) is a follow-up — see `docs/roadmap.md`.
+
+## Per-hop attestation (v1.3)
+
+`chain.VerifyAttested` is `Verify` plus attestation of every hop.
+The broker calls it whenever an attestor (local or remote) is
+configured; with neither configured it behaves exactly like
+`Verify` (no attestation enforcement, v0.1 behaviour).
+
+Routing is per hop, by the agent's `attest_endpoint` field
+(`Agent.AttestEndpoint`, persisted in the agents table):
+
+- Empty endpoint: this host. The local attestor (SPIRE Workload
+  API, or `LocalAttestor` in dev) attests, as before.
+- Non-empty endpoint: another host. The `RemoteAttestor` asks
+  that peer — HTTP peer attestation (`POST /v1/attest/remote`,
+  bearer `AIP_ATTEST_PEER_TOKEN`) or the SPIRE server, which
+  knows every host in the trust domain and ignores the endpoint.
+  A hop that cannot be attested on its host is refused; a hop
+  with an endpoint and no remote attestor configured is refused
+  rather than silently unattested.
+
+This closes the v1.1 same-host limitation: v1.1's per-hop
+attestation (unmerged branch) could only attest workloads on the
+same host as the SPIRE agent, and refused cross-host hops. v1.3
+attests them through the server-side query instead. See
+`docs/attestation.md` for the SPIRE server setup and the peer
+endpoint's threat model (no SVID bytes ever cross the wire).
 
 ## Version reconciliation
 

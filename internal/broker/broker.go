@@ -67,6 +67,11 @@ type Broker struct {
 	// audited. Nil (default) means no attestation enforcement —
 	// the v0.1 behaviour, documented in docs/attestation.md.
 	Attestor attest.Attestor
+	// RemoteAttestor, when set alongside Attestor, attests chain
+	// hops that run on other hosts (v1.3, spec §5): agents whose
+	// AttestEndpoint is set are verified through it instead of the
+	// local agent. Nil means a cross-host hop is refused.
+	RemoteAttestor attest.RemoteAttestor
 	// PDP is the policy decision point for per-call decisions.
 	// Nil means the built-in engine (policy.BuiltinPDP).
 	PDP policy.PDP
@@ -78,13 +83,24 @@ type Broker struct {
 	// after the state change. Nil means no signalling (v0.4c
 	// behaviour). Transmission failure never fails the revoke.
 	Signals *signals.Hub
+	// Revocations is the shared revocation cache (v1.3, spec
+	// §11/§13). When set, every Revoke records into it and every
+	// Exchange consults it, so a revoke on one replica is honoured
+	// immediately by every other replica — even one whose store
+	// has not yet seen the mutation. Nil means revocation is
+	// enforced from the store alone (v1.0 behaviour).
+	Revocations *signals.SharedRevocationCache
 	// Obs is the observability provider (nil = no-op tracing/metrics).
 	Obs *observability.Provider
 	// RateLimiter enforces per-agent / per-grant / per-destination
-	// ceilings (v0.4b, spec §10). Nil means a default in-memory
-	// limiter with platform defaults is built lazily.
-	RateLimiter *ratelimit.Limiter
-	// limiterMu guards the lazy RateLimiter construction.
+	// ceilings (v0.4b, spec §10). It is the ratelimit.Limiter
+	// interface (v1.3): nil means a default in-memory limiter with
+	// platform defaults is built lazily; server mode wires a
+	// shared Postgres/Redis limiter so the ceiling is enforced
+	// across replicas, not per replica.
+	RateLimiter ratelimit.Limiter
+	// limiterMu guards the lazy RateLimiter construction (v1.2:
+	// concurrent exchanges used to race on the assignment).
 	limiterMu sync.Mutex
 	// ProofIssuer mints DPoP proof tokens bound to the downstream
 	// call (v0.4b, spec §5). Nil means no downstream proof is
@@ -174,9 +190,20 @@ func (b *Broker) now() time.Time {
 	return time.Now()
 }
 
-// limiterMu guards the lazy default RateLimiter (v1.2): concurrent
-// exchanges used to race on the assignment.
-func (b *Broker) limiter() *ratelimit.Limiter {
+// revoked consults the shared revocation cache, if one is wired
+// in. False means "not revoked in the cache" — the store checks in
+// Exchange still apply.
+func (b *Broker) revoked(kind, id string) bool {
+	if b.Revocations == nil || id == "" {
+		return false
+	}
+	return b.Revocations.Revoked(kind, id)
+}
+
+// limiter returns the configured RateLimiter, or lazily builds
+// the default in-memory one (v1.2: guarded by limiterMu —
+// concurrent exchanges used to race on the assignment).
+func (b *Broker) limiter() ratelimit.Limiter {
 	b.limiterMu.Lock()
 	defer b.limiterMu.Unlock()
 	if b.RateLimiter != nil {
@@ -395,6 +422,22 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 		b.audit(grant, req, "exchange", "deny", "grant_revoked")
 		return nil, ErrGrantRevoked
 	}
+	// Shared revocation cache (v1.3): a revoke recorded by another
+	// replica — or by a signal this replica has not applied to its
+	// own store yet — denies here even when the local store still
+	// shows the subject live.
+	if b.revoked("grant", grant.ID) {
+		b.audit(grant, req, "exchange", "deny", "grant_revoked (shared revocation cache)")
+		return nil, ErrGrantRevoked
+	}
+	if b.revoked("user", grant.UserID) {
+		b.audit(grant, req, "exchange", "deny", "user_revoked (shared revocation cache)")
+		return nil, errors.New("user_revoked")
+	}
+	if b.revoked("agent", grant.AgentID) {
+		b.audit(grant, req, "exchange", "deny", "agent_revoked (shared revocation cache)")
+		return nil, ErrAgentSuspended
+	}
 	// A SCIM-deprovisioned user can never exchange again.
 	if u, ok := b.DB.User(grant.UserID); ok && u.Deprovisioned {
 		b.audit(grant, req, "exchange", "deny", "user_deprovisioned")
@@ -410,11 +453,18 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 	// and tenant, the leaf must be this grant's agent, depth must
 	// be within the tenant's configured maximum, and the effective
 	// permission is the intersection of every hop's permissions.
-	// v1.1: when an attestor is configured, every hop is also
-	// attested (VerifyAttested); the leaf attestation below then
-	// re-checks the calling workload itself.
+	// When an attestor is configured, chain verification also
+	// attests every hop (v1.1 same-host, v1.3 cross-host): local
+	// hops through the local attestor, cross-host hops through
+	// the remote attestor. The old leaf-only attestation below
+	// is subsumed by that.
 	tenant, _ := b.DB.Tenant(grant.TenantID)
-	verified, err := chain.VerifyAttested(context.Background(), b.DB, tenant, grant, req.ActChain, now, b.Attestor)
+	var verified *chain.VerifiedChain
+	if b.Attestor != nil || b.RemoteAttestor != nil {
+		verified, err = chain.VerifyAttested(b.DB, tenant, grant, req.ActChain, now, b.Attestor, b.RemoteAttestor)
+	} else {
+		verified, err = chain.Verify(b.DB, tenant, grant, req.ActChain, now)
+	}
 	if err != nil {
 		b.audit(grant, req, "exchange", "deny", "chain verification failed: "+err.Error())
 		return nil, err
@@ -426,23 +476,14 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 	if !ok || agent.Suspended {
 		return nil, ErrAgentSuspended
 	}
-	// Attestation enforcement (v0.2): if an attestor is configured,
-	// the workload must prove it is the registered SPIFFE identity.
-	if b.Attestor != nil {
-		at, err := b.Attestor.Attest(context.Background(), attest.AttestRequest{SPIFFEID: agent.SPIFFEID})
-		if err != nil {
-			b.audit(grant, req, "exchange", "deny", "attestation failed: "+err.Error())
-			return nil, fmt.Errorf("attestation failed: %w", err)
-		}
-		if at.SPIFFEID != agent.SPIFFEID {
-			b.audit(grant, req, "exchange", "deny", "attestation SPIFFE ID mismatch")
-			return nil, errors.New("attestation SPIFFE ID mismatch")
-		}
-	}
 	// A revoked session can no longer exchange, even if the grant lives.
 	sess, _ := b.DB.Session(req.SessionID)
 	if sess != nil && sess.Revoked {
 		b.audit(grant, req, "exchange", "deny", "session_revoked")
+		return nil, errors.New("session_revoked")
+	}
+	if req.SessionID != "" && b.revoked("session", req.SessionID) {
+		b.audit(grant, req, "exchange", "deny", "session_revoked (shared revocation cache)")
 		return nil, errors.New("session_revoked")
 	}
 	// Audience must be in the grant's services (RFC 8707 binding).
@@ -1059,6 +1100,16 @@ func (b *Broker) revoke(kind, id, reason string, transmit bool) (n int, err erro
 	// new access tokens. Best-effort and audited per grant; a
 	// provider failure never fails the local revoke.
 	b.revokeAtProviders(revokedGrants, reason, now)
+	// Shared revocation cache (v1.3): record the revocation so
+	// every other replica denies immediately, even before it
+	// applies the SSF signal or re-reads the store. A recording
+	// failure is audited, never returned — the store mutation
+	// already happened.
+	if n > 0 && b.Revocations != nil {
+		if err := b.Revocations.Record(context.Background(), strings.ToLower(kind), id, tenantID, reason, now); err != nil {
+			b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", now.UnixNano()), Timestamp: now, TenantID: tenantID, Actor: "control-plane", GrantID: id, Action: "revocation_cache_record", Decision: "deny", Detail: "shared revocation record failed (revoke still applied): " + err.Error()})
+		}
+	}
 	// SSF/CAEP propagation (v0.4d): transmit after the state change,
 	// only when something actually changed. A transmission failure
 	// is audited, never returned — the revoke already happened.

@@ -1,6 +1,6 @@
 # Agentic Identity Platform
 
-> **v1.2.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
+> **v1.3.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
 
 Apache 2.0 · Go (stdlib only) · No Kubernetes required · Runs on a laptop or in BYOC.
 
@@ -66,6 +66,7 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 - **Credential broker** — refresh tokens envelope-encrypted (AES-256-GCM, per-tenant DEK, local KMS key), mint short-lived (5 min) access tokens, **never returns a refresh token**. Demo provider mints clearly-labelled `demo_at_…` tokens; real providers (GitHub/Google/Slack) are connected in v0.3 — see `docs/oauth-providers.md`.
 - **Policy + gateway** — per-call allow/deny/step-up (high-impact tools need human approval), session call budget, allow-listed hosts; egress proxy injects the token for an allowed destination only and redacts it from responses. **Step-up is a real workflow in v0.4a** — a stepped-up call returns 202 with a pending approval, a human approves/denies it in the Approvals inbox, and the original call resumes exactly once; critical actions need two distinct approvers. See `docs/approvals.md`.
 - **Rate limiting + DPoP proof tokens (v0.4b)** — token-bucket ceilings per agent (60/min), grant (30/min) and destination (20/min), configurable per policy (narrow-only), breach = 429 + Retry-After + audit + metric. DPoP (RFC 9449, Ed25519) binds tokens to method/URL/access-token hash; the gateway verifies the proof before injecting, so a stolen bearer token does not replay. Documented exception tokens for CLIs/SDKs: 5–15 min, narrowed scopes, justification, DPoP-bound when a public key is supplied, auto-revoked on session end. See `docs/rate-limiting.md` and `docs/proof-tokens.md`.
+- **Shared rate limiter + revocation cache + cross-host attestation (v1.3)** — the limiter is shared across replicas (Postgres `rate_limit_buckets`, row-locked allow, default in server mode; or Redis, one atomic Lua script; `AIP_RATE_LIMIT_STORE`). Revocations are recorded in a shared `revocations` table and consulted on every exchange, so a revoke on one replica denies on every other. Chain hops on other hosts are attested via the SPIRE server (`AIP_ATTESTOR=spire-server`) or a peer AIP server (`POST /v1/attest/remote`, `AIP_REMOTE_ATTESTOR=http-peer`, bearer peer token, no SVID bytes cross the wire). Multi-replica behaviour is live-tested in `internal/multireplica` (two brokers, one Postgres). See `docs/rate-limiting.md`, `docs/revocation.md`, `docs/attestation.md`, `docs/ha.md`.
 - **Sandbox adapters** — interface `Create/Destroy/Attest/InjectPlaceholder/RouteEgress/Observe` with two adapters: `local` (dev stub, honestly labelled *not* a security boundary) and `northflank` (Northflank egress proxy as `RouteEgress`; returns a clear error when not configured — **no live Northflank integration is claimed**).
 - **UI** — single UI, two views: **Platform controls** (tenants, policies, registry, audit, revocation centre) and **User controls** (my grants, my consents, connected accounts, per-agent permissions, my activity). Same API/UI locally and against a team server.
 - **Laptop mode** — single binary `aipd`, localhost-only, OS keychain where available, encrypted local vault; see `docs/laptop.md`.
@@ -107,18 +108,18 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 | Audit sync to team server (local mode) | Implemented (watermarked, deduped, tested); signed hash-chained audit + SIEM export in v0.4c |
 | Secure Enclave / TPM-backed keys | Keychain / Secret Service where available; v0.1 reports the actual backend honestly |
 | Step-up approval workflow | Implemented in v0.4a (202 → approve/deny → resume once; critical = two approvers); approver push notification is a follow-up — see `docs/approvals.md` |
-| Rate limiting / abuse controls | Implemented in v0.4b (token bucket, per-agent/grant/destination); per-process only — a shared limiter is v1.1 |
+| Rate limiting / abuse controls | Implemented in v0.4b (token bucket, per-agent/grant/destination); **shared across replicas in v1.3** (Postgres row-locked buckets by default in server mode, or Redis Lua; `AIP_RATE_LIMIT_STORE`) |
 | Master-key / DEK rotation (built-in vault) | Implemented in v0.4e (per-team DEK, master rotation, crypto-shredding) |
 | Docker Compose | `docker compose config` validated; `docker compose up` cannot run in the dev VM (runc `setns` denied) — see v0.5 notes |
-| HA multi-replica | Advisory lock + Helm PDB/probes in v1.0; **no live multi-replica K8s test yet** (no cluster in the dev VM); idempotency + quota counters + registry + SSF replay/outbox are shared in Postgres since v1.1 — see `docs/ha.md` |
+| HA multi-replica | Advisory lock + Helm PDB/probes in v1.0; **shared rate limiter + shared revocation cache in v1.3**, live-tested with two brokers against one Postgres (`internal/multireplica`); **no live multi-replica K8s test yet** (no cluster in the dev VM); idempotency + quota counters + registry + SSF replay/outbox are shared in Postgres since v1.1 — see `docs/ha.md` |
 | In-process TLS | Implemented in v1.0 (`AIP_TLS_CERT`/`AIP_TLS_KEY`, min TLS 1.2) — see `docs/tls.md` |
 | Idempotency / pagination / CLI | Implemented in v1.0 — see `docs/api.md` |
-| SSF/CAEP revocation | Implemented (v0.4d): signed SETs, revocation cache, latency measurement; no retry queue, no persistent jti replay store yet |
+| SSF/CAEP revocation | Implemented (v0.4d): signed SETs, revocation cache, latency measurement; **shared revocation cache in v1.3** (revocations table, consulted on every exchange); retry/backoff outbox + persistent jti replay store in v1.1 |
 | Docker adapter | **Implemented in v0.5 with real Engine API calls** (create/attest/inject/destroy live-tested; container start blocked in this VM — runc `setns` denied — see `docs/adapters/docker.md`) |
 | Conformance + portability suite | **Implemented in v0.5** (`internal/conformance`): no-secret-in-sandbox, secret-scan, destroy-removes, cross-tenant, two-adapter portability — see `docs/conformance.md` |
-| Sub-agent chain verification | Implemented in v0.4e — broker verifies `act_chain`, mints with the intersection of every hop's live grants, per-tenant depth (default 3, max 10) — see `docs/chain.md` |
-| Tool registry + description hash | Implemented in v0.5b (SHA-256 of name + description + input schema, verified before every call on REST/MCP/A2A; tampered or missing description refused); registry is in-memory, Postgres persistence is a follow-up — see `docs/tool-registry.md` |
-| Signed agent cards (A2A) | Implemented in v0.5b (Ed25519, `AIP_CARD_SIGNING_KEY` for a stable key, ephemeral otherwise); cross-platform trust + revocation list are follow-ups |
+| Sub-agent chain verification | Implemented in v0.4e — broker verifies `act_chain`, mints with the intersection of every hop's live grants, per-tenant depth (default 3, max 10); **cross-host per-hop attestation in v1.3** (SPIRE server query or HTTP peer attestation) — see `docs/chain.md` |
+| Tool registry + description hash | Implemented in v0.5b (SHA-256 of name + description + input schema, verified before every call on REST/MCP/A2A; tampered or missing description refused); registry persisted in Postgres since v1.1 — see `docs/tool-registry.md` |
+| Signed agent cards (A2A) | Implemented in v0.5b (Ed25519, `AIP_CARD_SIGNING_KEY` for a stable key, ephemeral otherwise); revocation list in v1.1; cross-platform trust is a follow-up |
 | MCP / A2A gateway | Implemented in v0.5b (`POST /mcp`: initialize/ping/tools/list/tools/call; `POST /a2a`: message/send) — both route through the same PDP → broker → gateway path as REST, no bypass — see `docs/mcp-a2a.md` |
 
 ## Verification — prove it works, don't just compile it

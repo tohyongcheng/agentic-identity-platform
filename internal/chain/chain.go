@@ -102,28 +102,6 @@ func Verify(db store.Store, tenant *store.Tenant, rootGrant *store.Grant, actCha
 	return verify(db, tenant, rootGrant, actChain, now, nil)
 }
 
-// VerifyAttested is Verify plus per-hop attestation (v1.1, spec
-// §5): every hop's registered SPIFFE ID is attested through the
-// configured attestor, and the attestation must match the agent
-// and not be expired. The leaf-only attestation the broker did
-// before v1.1 proved the calling workload; this proves every hop
-// in the delegation chain is a real, attested workload.
-//
-// Honest scope: attestation is only as strong as the attestor.
-// With the SPIRE Workload API, the attestor can only fetch SVIDs
-// for workloads on the same host/agent — a hop on another host
-// cannot be attested this way and is refused. Cross-host hop
-// attestation needs a SPIRE server-side query (verifying the
-// hop's SVID against the trust bundle), which is a follow-up.
-// With LocalAttestor (dev) the check proves the interface, not
-// the workload — see docs/attestation.md.
-func VerifyAttested(ctx context.Context, db store.Store, tenant *store.Tenant, rootGrant *store.Grant, actChain []string, now time.Time, attestor attest.Attestor) (*VerifiedChain, error) {
-	if attestor == nil {
-		return Verify(db, tenant, rootGrant, actChain, now)
-	}
-	return verify(db, tenant, rootGrant, actChain, now, attestor)
-}
-
 func verify(db store.Store, tenant *store.Tenant, rootGrant *store.Grant, actChain []string, now time.Time, attestor attest.Attestor) (*VerifiedChain, error) {
 	maxDepth := MaxDepthFor(tenant)
 	chain := actChain

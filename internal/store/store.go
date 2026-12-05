@@ -63,15 +63,22 @@ type User struct {
 }
 
 type Agent struct {
-	ID           string    `json:"id"`
-	TenantID     string    `json:"tenant_id"`
-	TeamID       string    `json:"team_id"`
-	Name         string    `json:"name"`
-	SPIFFEID     string    `json:"spiffe_id"`
-	OwnerUserID  string    `json:"owner_user_id"`
-	Capabilities []string  `json:"capabilities"`
-	Suspended    bool      `json:"suspended"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID           string   `json:"id"`
+	TenantID     string   `json:"tenant_id"`
+	TeamID       string   `json:"team_id"`
+	Name         string   `json:"name"`
+	SPIFFEID     string   `json:"spiffe_id"`
+	OwnerUserID  string   `json:"owner_user_id"`
+	Capabilities []string `json:"capabilities"`
+	Suspended    bool     `json:"suspended"`
+	// AttestEndpoint is the base URL of the AIP server that can
+	// attest this agent (v1.3, spec §5): empty means "this host"
+	// (the local SPIRE agent / local attestor); a URL means the
+	// agent runs on another host, and chain verification asks
+	// that peer (or the SPIRE server) instead of the local agent.
+	// Never a credential: attestation replies carry no SVID bytes.
+	AttestEndpoint string    `json:"attest_endpoint"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 // Grant is a first-class, user-visible delegation record (spec §6).

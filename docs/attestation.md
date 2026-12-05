@@ -68,6 +68,76 @@ cache, and the attestor wiring (attest returns 502 when the agent
 is unreachable — verified in the live smoke test). The first deploy
 against a real SPIRE agent is the live test; see step 4 above.
 
+## Cross-host attestation (v1.3)
+
+The Workload API only works on the workload's own host, so a
+delegation chain whose hops run on several hosts needs a
+server-side query. Two paths, both behind the `RemoteAttestor`
+interface (`internal/attest/remote.go`):
+
+### SPIRE server query (canonical)
+
+`SpireServerAttestor` (spire-api-sdk v1.2.4, free Apache-2.0)
+dials the SPIRE server and asks two questions about the hop's
+SPIFFE ID: does an entry exist for it (`Entry/ListEntries`
+filtered by SPIFFE ID), and is its agent live and attested
+(`Agent/GetAgent`: not banned, X.509 SVID unexpired)? Both must
+hold. That proves registration + live agent attestation on any
+host in the trust domain. It does **not** prove a fresh SVID —
+the server holds serials and expiries, not SVIDs; the fresh-SVID
+check still happens on the workload's own host via the Workload
+API.
+
+Setup:
+
+1. Run `spire-server` for the trust domain (see the SPIRE
+   quickstart: `spire-server run -config server.conf`, with a
+   datastore and a CA). Agents join with `spire-agent` and a
+   join token / attestor; entries are created with
+   `spire-server entry create -spiffeID <id> -parentID <agent> -selector ...`.
+2. Point the platform at the server socket:
+   `SPIRE_SERVER_SOCKET=/run/spire/sockets/server.sock`
+   (default) and `AIP_ATTESTOR=spire-server`, or
+   `AIP_REMOTE_ATTESTOR=spire-server` alongside a local attestor.
+   The socket is local to the replica's host: in practice each
+   replica host runs (or reaches over the private network) the
+   same server. Remote TCP access (`SPIRE_SERVER_ADDR`) is
+   insecure in this release and dev-only — production servers
+   require an admin SVID for remote API access, and wiring that
+   mTLS is a follow-up.
+3. Register each agent's SPIFFE ID in the platform as usual;
+   hops with an `attest_endpoint` are verified through the
+   server, which ignores the endpoint (it knows every host).
+
+The server client is **not** live-tested against a real server
+in this VM (none exists here): it is tested against stub
+entry/agent clients (`internal/attest/remote_test.go`) proving
+the accept/refuse logic (no entry, banned, expired SVID). The
+first deploy against a real server is the live test.
+
+### HTTP peer attestation (no SPIRE server)
+
+`HTTPPeerAttestor` asks a peer AIP server's
+`POST /v1/attest/remote` endpoint, which attests through its
+local attestor and returns the attestation. Auth is a bearer
+peer token (`AIP_ATTEST_PEER_TOKEN`, constant-time compared;
+the endpoint answers 501 when no token is configured). The
+peer sets `AIP_REMOTE_ATTESTOR=http-peer` and the token; each
+agent that runs on another host gets that host's base URL in
+`attest_endpoint`.
+
+Threat model: the reply carries no SVID bytes
+(`Attestation.SVID.Raw` is `json:"-"`, and the endpoint nils it
+before responding), so credential material never leaves its
+host. The client verifies the SPIFFE ID matches and the SVID
+has not expired, and refuses a mismatched or expired reply.
+The peer token is a shared secret — rotate it like any other,
+and only peer AIP servers over the private network (or TLS)
+should hold it. This path is fully live-tested end to end
+(`TestCrossHostAttestationViaPeer`: two real HTTP servers, good
+token exchanges, wrong token and no-remote-attestor both
+denied).
+
 ## What is still a stub
 
 - JWT-SVIDs are not fetched (X.509 only); `FetchJWTSVID` /
