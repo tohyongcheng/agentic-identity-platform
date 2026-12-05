@@ -9,6 +9,10 @@
 // Env: AIP_ADDR, AIP_DATA_DIR, AIP_MASTER_KEY (hex 32B), AIP_DEV_LOGIN,
 // AIP_SESSION_SECRET, AIP_GATEWAY_KEY, AIP_TEAM_SERVER (local audit sync),
 // AIP_OIDC_ISSUER / AIP_OIDC_CLIENT_ID / AIP_OIDC_CLIENT_SECRET,
+// AIP_GITHUB_CLIENT_ID/SECRET, AIP_GOOGLE_CLIENT_ID/SECRET,
+// AIP_SLACK_CLIENT_ID/SECRET, AIP_OAUTH_REDIRECT_URL,
+// AIP_SCIM_TOKEN, AIP_SCIM_TENANT_ID, AIP_TEAM_SERVER,
+// AIP_TEAM_SERVER_TOKEN, AIP_SYNC_TOKEN,
 // NORTHFLANK_API_URL, NORTHFLANK_EGRESS_PROXY_URL, NORTHFLANK_API_TOKEN,
 // DATABASE_URL (Postgres store; empty = file store), AIP_PDP
 // (builtin|opa|cedar), AIP_OPA_URL, AIP_CEDAR_POLICIES (file),
@@ -29,10 +33,13 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/adapters"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/api"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/attest"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/auditsync"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/localkeychain"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/oauthproviders"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/scim"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/vault"
@@ -133,9 +140,33 @@ func main() {
 	}
 	_ = db.Save()
 
+	// Real OAuth providers (v0.3): GitHub / Google / Slack, each
+	// registered only when its client credentials are configured.
+	// The demo provider stays for the seeded demo connection only.
+	oauthRedirect := env("AIP_OAUTH_REDIRECT_URL", "http://localhost:8080/auth/oauth/callback")
+	brokerProviders := map[string]broker.Provider{"demo": broker.DemoProvider{}}
+	oauthProviders := map[string]*oauthproviders.Provider{}
+	if id, sec := os.Getenv("AIP_GITHUB_CLIENT_ID"), os.Getenv("AIP_GITHUB_CLIENT_SECRET"); id != "" && sec != "" {
+		p := oauthproviders.NewGitHub(id, sec, oauthRedirect)
+		brokerProviders["github"] = p
+		oauthProviders["github"] = p
+		log.Printf("oauth provider configured: github")
+	}
+	if id, sec := os.Getenv("AIP_GOOGLE_CLIENT_ID"), os.Getenv("AIP_GOOGLE_CLIENT_SECRET"); id != "" && sec != "" {
+		p := oauthproviders.NewGoogle(id, sec, oauthRedirect)
+		brokerProviders["google"] = p
+		oauthProviders["google"] = p
+		log.Printf("oauth provider configured: google")
+	}
+	if id, sec := os.Getenv("AIP_SLACK_CLIENT_ID"), os.Getenv("AIP_SLACK_CLIENT_SECRET"); id != "" && sec != "" {
+		p := oauthproviders.NewSlack(id, sec, oauthRedirect)
+		brokerProviders["slack"] = p
+		oauthProviders["slack"] = p
+		log.Printf("oauth provider configured: slack")
+	}
 	br := &broker.Broker{
 		DB: db, Vault: vlt,
-		Providers: map[string]broker.Provider{"demo": broker.DemoProvider{}},
+		Providers: brokerProviders,
 		Policies: func(tenantID string) []*store.Policy {
 			return db.ListPolicies(tenantID)
 		},
@@ -222,6 +253,26 @@ func main() {
 		log.Printf("attestor: %s", attestor.Name())
 	}
 
+	// SCIM 2.0 (v0.3): configured only when a bearer token and a
+	// tenant are set. Deprovisioning cascades through broker.Revoke.
+	var scimSvc *scim.Service
+	if tok, tenantID := os.Getenv("AIP_SCIM_TOKEN"), os.Getenv("AIP_SCIM_TENANT_ID"); tok != "" && tenantID != "" {
+		scimSvc = &scim.Service{DB: db, Token: tok, TenantID: tenantID,
+			Revoker: func(kind, id, reason string) (int, error) { return br.Revoke(kind, id, reason) }}
+		log.Printf("scim configured for tenant %s", tenantID)
+	} else if tok != "" || tenantID != "" {
+		log.Printf("scim partially configured (need both AIP_SCIM_TOKEN and AIP_SCIM_TENANT_ID); SCIM disabled")
+	}
+
+	// Audit sync (v0.3): local mode pushes to the team server.
+	var auditSync *auditsync.Syncer
+	if ts := os.Getenv("AIP_TEAM_SERVER"); ts != "" {
+		auditSync = &auditsync.Syncer{DB: db, TeamServerURL: ts, Token: os.Getenv("AIP_TEAM_SERVER_TOKEN"),
+			WatermarkPath: filepath.Join(*dataDir, "audit-sync.json")}
+		auditSync.LoadWatermark()
+		log.Printf("audit sync configured: team server %s", ts)
+	}
+
 	srv := &api.Server{
 		DB: db, Vault: vlt, Broker: br, PDP: pdp, Attestor: attestor,
 		Sessions: auth.NewSessionManager(os.Getenv("AIP_SESSION_SECRET")),
@@ -230,8 +281,16 @@ func main() {
 			adapters.NewNorthflankFromEnv(),
 			adapters.NewE2BFromEnv(),
 			adapters.NewDaytonaFromEnv(),
+			adapters.NewModalFromEnv(),
+			adapters.NewVercelFromEnv(),
+			adapters.NewCloudflareFromEnv(),
+			adapters.NewMicrosandboxFromEnv(),
 		),
 		Providers:       providers,
+		OAuthProviders:  oauthProviders,
+		SCIM:            scimSvc,
+		AuditSync:       auditSync,
+		SyncToken:       os.Getenv("AIP_SYNC_TOKEN"),
 		DevLoginEnabled: env("AIP_DEV_LOGIN", "true") == "true",
 		Mode:            *mode,
 		TeamServer:      os.Getenv("AIP_TEAM_SERVER"),
@@ -268,8 +327,22 @@ func main() {
 			_ = db.Save()
 		}
 	}()
+	// Audit sync (local mode): push queued audit events to the team
+	// server every 60s when configured. Failures are logged and
+	// retried — the watermark only advances on success.
+	if auditSync != nil {
+		go func() {
+			for range time.Tick(60 * time.Second) {
+				if n, err := auditSync.Sync(context.Background()); err != nil {
+					log.Printf("audit sync: %v", err)
+				} else if n > 0 {
+					log.Printf("audit sync: pushed %d events", n)
+				}
+			}
+		}()
+	}
 
-	log.Printf("agentic-identity-platform v0.2.0 mode=%s addr=%s data=%s keychain=%s", *mode, *addr, *dataDir, keychainStatus)
+	log.Printf("agentic-identity-platform v0.3.0 mode=%s addr=%s data=%s keychain=%s", *mode, *addr, *dataDir, keychainStatus)
 	if *mode == "local" {
 		log.Printf("LOCAL MODE: bound to localhost only. Laptop is a trusted device, not a sandbox host — see docs/laptop.md")
 	}

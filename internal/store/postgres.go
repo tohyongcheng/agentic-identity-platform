@@ -119,8 +119,10 @@ CREATE TABLE IF NOT EXISTS teams (
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), team_id TEXT,
   email TEXT NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL, subject TEXT,
+  deprovisioned BOOLEAN NOT NULL DEFAULT FALSE,
   UNIQUE (tenant_id, email)
 );
+ALTER TABLE users ADD COLUMN IF NOT EXISTS deprovisioned BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE TABLE IF NOT EXISTS agents (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), team_id TEXT,
   name TEXT NOT NULL, spiffe_id TEXT NOT NULL, owner_user_id TEXT,
@@ -343,18 +345,18 @@ func (s *PostgresStore) PutUser(u *User) error {
 		return errNil("user")
 	}
 	return s.q.Exec(s.ctx(),
-		`INSERT INTO users (id, tenant_id, team_id, email, name, role, subject) VALUES ($1,$2,$3,$4,$5,$6,$7)
-		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, team_id=EXCLUDED.team_id, email=EXCLUDED.email, name=EXCLUDED.name, role=EXCLUDED.role, subject=EXCLUDED.subject`,
-		u.ID, u.TenantID, u.TeamID, u.Email, u.Name, string(u.Role), u.Subject)
+		`INSERT INTO users (id, tenant_id, team_id, email, name, role, subject, deprovisioned) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, team_id=EXCLUDED.team_id, email=EXCLUDED.email, name=EXCLUDED.name, role=EXCLUDED.role, subject=EXCLUDED.subject, deprovisioned=EXCLUDED.deprovisioned`,
+		u.ID, u.TenantID, u.TeamID, u.Email, u.Name, string(u.Role), u.Subject, u.Deprovisioned)
 }
 
 func userFromRow(row map[string]any) *User {
 	return &User{ID: strVal(row, "id"), TenantID: strVal(row, "tenant_id"), TeamID: strVal(row, "team_id"),
-		Email: strVal(row, "email"), Name: strVal(row, "name"), Role: Role(strVal(row, "role")), Subject: strVal(row, "subject")}
+		Email: strVal(row, "email"), Name: strVal(row, "name"), Role: Role(strVal(row, "role")), Subject: strVal(row, "subject"), Deprovisioned: boolVal(row, "deprovisioned")}
 }
 
 func (s *PostgresStore) User(id string) (*User, bool) {
-	row, err := s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject FROM users WHERE id=$1`, id)
+	row, err := s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject, deprovisioned FROM users WHERE id=$1`, id)
 	if err != nil {
 		return nil, false
 	}
@@ -365,9 +367,9 @@ func (s *PostgresStore) UserByEmail(tenantID, email string) (*User, bool) {
 	var row map[string]any
 	var err error
 	if tenantID == "" {
-		row, err = s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject FROM users WHERE email=$1 ORDER BY id LIMIT 1`, email)
+		row, err = s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject, deprovisioned FROM users WHERE email=$1 ORDER BY id LIMIT 1`, email)
 	} else {
-		row, err = s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject FROM users WHERE tenant_id=$1 AND email=$2 ORDER BY id LIMIT 1`, tenantID, email)
+		row, err = s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject, deprovisioned FROM users WHERE tenant_id=$1 AND email=$2 ORDER BY id LIMIT 1`, tenantID, email)
 	}
 	if err != nil {
 		return nil, false
@@ -382,9 +384,9 @@ func (s *PostgresStore) UserBySubject(tenantID, subject string) (*User, bool) {
 	var row map[string]any
 	var err error
 	if tenantID == "" {
-		row, err = s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject FROM users WHERE subject=$1 ORDER BY id LIMIT 1`, subject)
+		row, err = s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject, deprovisioned FROM users WHERE subject=$1 ORDER BY id LIMIT 1`, subject)
 	} else {
-		row, err = s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject FROM users WHERE tenant_id=$1 AND subject=$2 ORDER BY id LIMIT 1`, tenantID, subject)
+		row, err = s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject, deprovisioned FROM users WHERE tenant_id=$1 AND subject=$2 ORDER BY id LIMIT 1`, tenantID, subject)
 	}
 	if err != nil {
 		return nil, false
@@ -396,9 +398,9 @@ func (s *PostgresStore) ListUsers(tenantID string) []*User {
 	var rows []map[string]any
 	var err error
 	if tenantID == "" {
-		rows, err = s.q.Query(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject FROM users ORDER BY id`)
+		rows, err = s.q.Query(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject, deprovisioned FROM users ORDER BY id`)
 	} else {
-		rows, err = s.q.Query(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject FROM users WHERE tenant_id=$1 ORDER BY id`, tenantID)
+		rows, err = s.q.Query(s.ctx(), `SELECT id, tenant_id, team_id, email, name, role, subject, deprovisioned FROM users WHERE tenant_id=$1 ORDER BY id`, tenantID)
 	}
 	if err != nil {
 		return nil

@@ -38,13 +38,14 @@ type Team struct {
 }
 
 type User struct {
-	ID       string `json:"id"`
-	TenantID string `json:"tenant_id"`
-	TeamID   string `json:"team_id,omitempty"`
-	Email    string `json:"email"`
-	Name     string `json:"name"`
-	Role     Role   `json:"role"`
-	Subject  string `json:"subject,omitempty"` // OIDC sub, when logged in via IdP
+	ID            string `json:"id"`
+	TenantID      string `json:"tenant_id"`
+	TeamID        string `json:"team_id,omitempty"`
+	Email         string `json:"email"`
+	Name          string `json:"name"`
+	Role          Role   `json:"role"`
+	Subject       string `json:"subject,omitempty"`       // OIDC sub, when logged in via IdP
+	Deprovisioned bool   `json:"deprovisioned,omitempty"` // SCIM deprovisioned (v0.3); false = active. Grants are revoked on deprovision.
 }
 
 type Agent struct {

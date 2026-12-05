@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agentic Identity Platform API
-  version: 0.2.0
+  version: 0.3.0
   description: |
     Provider-agnostic agentic identity security. Token exchange (RFC 8693-style),
     machine-secret minting, cascading revocation, multi-tenancy, policy and
@@ -141,5 +141,26 @@ paths:
     get: {summary: OIDC callback, responses: {"302": {description: redirect to /ui}}}
   /v1/me:
     get: {summary: Current user, responses: {"200": {description: ok}}}
+  /auth/connect:
+    get: {summary: "OAuth connect — redirect a logged-in user to a real provider (github|google|slack) for authorisation, PKCE S256", responses: {"302": {description: redirect to provider}, "400": {description: provider not configured}}}
+  /auth/oauth/callback:
+    get: {summary: "OAuth callback — exchanges the code for a refresh token, encrypts it into a Connection, never returns it", responses: {"302": {description: redirect to /ui}, "400": {description: bad state / missing code}, "502": {description: provider exchange failed}}}
   /scim/v2/Users:
-    get: {summary: "SCIM — NOT implemented in v0.1 (501)", responses: {"501": {description: scim_not_implemented}}}
+    get: {summary: "SCIM 2.0 — list Users (filter userName eq only), bearer AIP_SCIM_TOKEN", responses: {"200": {description: ok}, "401": {description: unauthorized}, "503": {description: SCIM not configured}}}
+    post: {summary: "SCIM 2.0 — create User (group names map to roles; first group creates/finds the Team)", responses: {"201": {description: created}, "400": {description: bad request}, "401": {description: unauthorized}, "409": {description: already exists}, "503": {description: SCIM not configured}}}
+  /scim/v2/Users/{id}:
+    get: {summary: "SCIM 2.0 — get User", responses: {"200": {description: ok}, "404": {description: not found}}}
+    put: {summary: "SCIM 2.0 — replace User (fields provided are applied as replaces)", responses: {"200": {description: ok}, "404": {description: not found}}}
+    patch: {summary: "SCIM 2.0 — patch User (active=false deprovisions and cascades revocation)", responses: {"200": {description: ok}, "400": {description: unsupported op/path}, "404": {description: not found}}}
+    delete: {summary: "SCIM 2.0 — deprovision User (never hard-deletes; cascades revocation)", responses: {"204": {description: deprovisioned}, "404": {description: not found}}}
+  /scim/v2/Groups:
+    get: {summary: "SCIM 2.0 — list Groups (backed by Teams)", responses: {"200": {description: ok}, "401": {description: unauthorized}}}
+    post: {summary: "SCIM 2.0 — create Group (Team)", responses: {"201": {description: created}, "409": {description: already exists}}}
+  /scim/v2/ServiceProviderConfig:
+    get: {summary: "SCIM 2.0 — service provider config (honest: patch + filter supported; bulk, etag, sort unsupported)", responses: {"200": {description: ok}}}
+  /v1/audit/sync:
+    post: {summary: "Audit sync receive — batch of audit events from a local instance, deduped by event ID (sync token or gateway key)", responses: {"200": {description: "{accepted, duplicates}"}, "401": {description: unauthorized}, "503": {description: sync not configured}}}
+  /v1/audit/sync-now:
+    post: {summary: "Audit sync now — push queued local events to the team server (Admin/SecOps)", responses: {"200": {description: "{accepted, pending}"}, "503": {description: no team server configured}}}
+  /v1/audit/sync/status:
+    get: {summary: "Audit sync status — configured, pending count, last error", responses: {"200": {description: ok}}}

@@ -34,9 +34,36 @@ See the test files for the full list; headline coverage:
 - **API** — unauthenticated 401s, dev-login, gateway-key strict
   mode, RBAC matrix per endpoint, cross-tenant revoke denied,
   tenant isolation for grants / connections / audit, connections
-  never leaking refresh material, SCIM 501, unknown adapter,
+  never leaking refresh material, SCIM API (create/list/get/filter,
+  group → role, deprovision cascade, cross-tenant 404, delete
+  retains record), audit-sync receive (auth, accept, dedupe on
+  retry, status, sync-now 503 without a team server), OAuth
+  connect with an unconfigured provider (400), unknown adapter,
   Northflank not-configured, error shape `{error, message}`,
   injection attempts reflected safely.
+- **OAuth providers** — GitHub/Google/Slack mint against fake
+  token servers (form fields, token value, refresh never in the
+  returned token, provider errors surfaced, no-refresh error,
+  unconfigured credentials, PKCE S256 challenge, Google offline
+  + consent, secret never in the URL).
+- **SCIM** — auth required, create/list/get/filter/duplicate/
+  bad-email, patch role + name + unsupported path, deprovision
+  cascade via PATCH active=false and via DELETE (revoke called,
+  record retained), reactivate, groups create/duplicate/list/
+  members, group → role table, ServiceProviderConfig honesty.
+- **Audit sync** — happy path + idempotent retry (second sync
+  sends nothing), offline → retry succeeds without losing events,
+  no team server fails, 500 leaves the watermark, watermark
+  persists across Syncer instances.
+- **Adapters** — Modal/Vercel/Cloudflare/Microsandbox:
+  not-configured errors on every method, configured create/
+  attest/destroy, Modal+Vercel route-egress empty
+  (network/firewall controlled), Cloudflare requires account id,
+  Microsandbox returns the configured proxy URL, env wiring,
+  registry includes all eight adapters, profiles never leak keys.
+- **Broker** — exchange routes to the real provider by audience
+  (GitHub), unregistered real provider fails loudly (never a
+  silent demo fallback), deprovisioned user denied.
 - **E2E (local, no Docker, no external services)** — real server
   in-process: login → team → grant → connection → exchange →
   gateway call to a local test server (token injected upstream,
@@ -66,14 +93,14 @@ See the test files for the full list; headline coverage:
 
 | Item | Status | What to verify before production |
 |---|---|---|
-| SCIM provisioning | 501 stub, honest | Implement SCIM 2.0 or provision users manually; test deprovisioning cascades to grants |
+| SCIM provisioning | **Implemented in v0.3** (Users/Groups, bearer token, group → role, deprovision cascades revocation; tested incl. live smoke test) | Wire your IdP to `/scim/v2/`; still missing: bulk, wider filters, ETags (v0.4) |
 | Postgres store | JSON file store (0600); Postgres in compose is for v0.2 | Swap the store behind its interface; test durability, backup/restore, migrations |
 | SPIRE / SPIFFE SVIDs | SPIFFE IDs are modelled as strings; no attestation | Deploy SPIRE, test attestation (image, node, namespace) and SVID rotation |
-| Real OAuth providers | Demo provider only (`demo_at_…`) | Connect a real provider in staging; test refresh, scope-down, revocation at the provider |
+| Real OAuth providers | **Implemented in v0.3** (GitHub/Google/Slack; connect flow, audience routing, loud failure when unconfigured; tested against fake token servers + live smoke test) | Connect a real provider in staging; test refresh, scope-down, revocation at the provider (provider-side revocation on revoke is v0.4) |
 | OPA / Cedar PDP | Built-in rule engine, AuthZEN-shaped decisions | Swap in OPA/Cedar behind the PDP interface; test policy-as-code in CI |
-| E2B / Daytona / Modal / Vercel / Cloudflare / Microsandbox adapters | Interface defined; adapters not written | Write + conformance-test each adapter (see spec §9) |
+| E2B / Daytona / Modal / Vercel / Cloudflare / Microsandbox adapters | **Implemented in v0.3** (honest not-configured pattern; no live API calls claimed) | Live provisioning + conformance test per provider (v0.4); verify the egress control cannot be bypassed (direct IP, DNS, IPv6) |
 | Live Northflank API calls | Adapter records the session + returns the egress proxy URL; API calls are v0.2 | Test against a real Northflank BYOC cluster; verify the proxy cannot be bypassed (direct IP, DNS, IPv6) |
-| Audit sync from local mode | Designed, not implemented | Test the sync queue (offline → online) and that local audit cannot be tampered with before sync |
+| Audit sync from local mode | **Implemented in v0.3** (watermarked, at-least-once, deduped; tested incl. offline → retry + live smoke test) | Signed audit (hash chain / WORM) is v1.0; until then a compromised laptop could forge events — treat the team-server log as transport-trusted only |
 | Docker Compose | **Not tested — Docker is not installed in this VM** | Run `docker compose up --build` on a machine with Docker and re-run the E2E suite against it |
 | Rate limiting / abuse controls | Not implemented in v0.1 | Add per-agent / per-tenant rate limits and abuse detection before exposing the API beyond a trusted network |
 | Master-key / DEK rotation | Not implemented in the built-in vault | Rotate at the secret level (implemented) or point the vault at a KMS/HSM; test re-encryption |
