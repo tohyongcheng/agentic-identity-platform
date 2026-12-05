@@ -34,6 +34,23 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   no live API calls claimed). See
   `docs/adapters/modal-vercel-cloudflare-microsandbox.md`.
 
+## v0.4d — done (this branch)
+
+- Real SPIRE gRPC Workload API client (spec §5): `SpireWorkloadAPI`
+  on the free go-spiffe library (v2.6.0) — fetches real X.509 SVIDs
+  from the agent socket, fails closed when the agent is unreachable,
+  never invents an SVID; `SVIDCache` watches the X.509 context
+  stream and logs rotations. See `docs/attestation.md`.
+- SSF/CAEP real-time revocation (spec §11): broker `Revoke`
+  transmits a signed CAEP SET (HS256, stdlib) to local consumers
+  (revocation cache, broker) and HTTP receivers
+  (`AIP_SSF_RECEIVERS`); `POST /v1/signals/receive` verifies and
+  applies inbound signals idempotently without echo;
+  `GET /v1/signals/latency` reports measured propagation latency
+  against the 10s target (live smoke test: 68µs in-process, 0 over
+  target); OTEL `aip.revocation.latency` histogram. See
+  `docs/revocation.md`.
+
 ## v0.4 — in progress
 
 - OpenTelemetry observability (this branch): OTEL SDK, OTLP/HTTP
@@ -60,7 +77,8 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
 - Live Northflank / E2B / Daytona / Modal / Vercel / Cloudflare /
   Microsandbox API calls in the adapters, with a conformance test
   per provider (including the bypass check: direct IP, DNS, IPv6).
-- Real SPIRE gRPC Workload API client; full Cedar engine option.
+- Full Cedar engine option; SSF/CAEP retry queue + persistent jti
+  replay store; IdP CAEP receiver profiles.
 - Provider-side token revocation on revoke (e.g. GitHub
   `DELETE /applications/{client_id}/token`).
 - Postgres live conformance test (currently skips without
@@ -69,6 +87,7 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
 
 ## v1.0
 
-- SSF/CAEP real-time revocation, signed audit (hash-chained/WORM).
+- SSF/CAEP real-time revocation (v0.4d, done on this branch),
+  signed audit (hash-chained/WORM).
 - Secure Enclave / TPM-backed local keys.
 - Conformance suite for adapters; signed releases; LTS.

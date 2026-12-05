@@ -25,6 +25,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/scim"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/signals"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/vault"
 )
@@ -60,6 +61,11 @@ type Server struct {
 	PDP policy.PDP
 	// Attestor, when set, is used by the /v1/attest endpoint.
 	Attestor attest.Attestor
+	// Signals is the SSF/CAEP hub (v0.4d); nil means no signalling.
+	Signals *signals.Hub
+	// SSFSecret is the shared HMAC secret for signing/verifying
+	// SSF SETs. Empty means the receiver refuses all signals.
+	SSFSecret []byte
 	// Obs is the observability provider (nil = no-op).
 	Obs *observability.Provider
 }
@@ -851,6 +857,9 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/audit/sync", s.ReceiveAuditSync)
 	mux.HandleFunc("/v1/audit/sync-now", s.SyncAuditNow)
 	mux.HandleFunc("/v1/audit/sync/status", s.AuditSyncStatus)
+	mux.HandleFunc("/v1/signals/receive", s.ReceiveSignal)
+	mux.HandleFunc("/v1/signals/latency", s.SignalLatency)
+	mux.HandleFunc("/v1/signals", s.ListSignals)
 
 	mux.HandleFunc("/v1/exchange", s.Exchange)
 	mux.HandleFunc("/v1/mint", s.Mint)

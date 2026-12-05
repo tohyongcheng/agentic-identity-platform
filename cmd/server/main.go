@@ -17,6 +17,7 @@
 // DATABASE_URL (Postgres store; empty = file store), AIP_PDP
 // (builtin|opa|cedar), AIP_OPA_URL, AIP_CEDAR_POLICIES (file),
 // AIP_ATTESTOR (local|spire), SPIRE_AGENT_SOCKET,
+// AIP_SSF_SECRET, AIP_SSF_RECEIVERS (comma-separated URLs),
 // E2B_API_KEY, DAYTONA_API_KEY, DAYTONA_OUTBOUND_PROXY_URL.
 package main
 
@@ -29,6 +30,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -44,6 +46,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/scim"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/signals"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/vault"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/web"
@@ -253,9 +256,10 @@ func main() {
 	}
 	br.PDP = pdp
 
-	// Attestor selection (v0.2): "" = none (v0.1 behaviour),
-	// "local" = dev attestor (labelled, not real attestation),
-	// "spire" = SPIRE Workload API stub (see docs/attestation.md).
+	// Attestor selection (v0.2, real SPIRE client in v0.4d): "" = none
+	// (v0.1 behaviour), "local" = dev attestor (labelled, not real
+	// attestation), "spire" = real SPIRE Workload API gRPC client
+	// (go-spiffe) against the agent socket.
 	var attestor attest.Attestor
 	switch env("AIP_ATTESTOR", "") {
 	case "":
@@ -270,6 +274,55 @@ func main() {
 	if attestor != nil {
 		br.Attestor = attestor
 		log.Printf("attestor: %s", attestor.Name())
+	}
+
+	// SSF/CAEP revocation signals (v0.4d): the broker transmits a
+	// signed CAEP event on every revoke; local consumers (the
+	// revocation cache, and the broker itself for inbound signals)
+	// apply it, and HTTP transmitters forward it to configured
+	// receivers (other control planes, IdP, SIEM). The shared HMAC
+	// secret (AIP_SSF_SECRET) signs/verifies SETs; without it the
+	// receiver refuses all signals and outbound SETs cannot be
+	// signed, so the hub still works in-process only.
+	sigHub := &signals.Hub{}
+	revCache := signals.NewRevocationCache()
+	sigHub.AddConsumer(revCache)
+	sigHub.AddConsumer(signals.FuncConsumer{ConsumerName: "broker", Fn: func(ctx context.Context, ev signals.Event) error {
+		_, err := br.RevokeFromSignal(ev.Subject.Kind, ev.Subject.ID, ev.Reason)
+		return err
+	}})
+	ssfSecret := []byte(os.Getenv("AIP_SSF_SECRET"))
+	if len(ssfSecret) > 0 {
+		for _, u := range strings.Split(os.Getenv("AIP_SSF_RECEIVERS"), ",") {
+			u = strings.TrimSpace(u)
+			if u == "" {
+				continue
+			}
+			sigHub.AddTransmitter(&signals.HTTPTransmitter{URL: u, Secret: ssfSecret})
+			log.Printf("ssf receiver: %s", u)
+		}
+	} else {
+		log.Printf("ssf: no AIP_SSF_SECRET — signals work in-process only, receiver refuses SETs")
+	}
+	br.Signals = sigHub
+
+	// SVID rotation watcher (v0.4d): when attesting via SPIRE, watch
+	// the agent's X.509 context stream in the background and log
+	// rotations, so a long-lived session survives SVID rotation.
+	if attestor != nil && attestor.Name() == "spire" {
+		if sa, ok := attestor.(*attest.SpireAttestor); ok {
+			if api, ok := sa.API.(*attest.SpireWorkloadAPI); ok {
+				cache := attest.NewSVIDCache()
+				cache.OnRotate = func(id string, old, new attest.SVID) {
+					log.Printf("spire: SVID rotated for %s (was exp %s, now exp %s)", id, old.ExpiresAt, new.ExpiresAt)
+				}
+				go func() {
+					if err := cache.Watch(context.Background(), api); err != nil {
+						log.Printf("spire: SVID watch ended: %v", err)
+					}
+				}()
+			}
+		}
 	}
 
 	// SCIM 2.0 (v0.3): configured only when a bearer token and a
@@ -316,6 +369,8 @@ func main() {
 		GatewayKey:      os.Getenv("AIP_GATEWAY_KEY"),
 		KeychainStatus:  keychainStatus,
 		Secrets:         secretRegistry,
+		Signals:         sigHub,
+		SSFSecret:       ssfSecret,
 		Obs:             obs,
 	}
 

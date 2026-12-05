@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agentic Identity Platform API
-  version: 0.4.0
+  version: 0.4.2
   description: |
     Provider-agnostic agentic identity security. Token exchange (RFC 8693-style),
     machine-secret minting, cascading revocation, multi-tenancy, policy and
@@ -212,6 +212,12 @@ paths:
     post: {summary: "SCIM 2.0 — create Group (Team)", responses: {"201": {description: created}, "409": {description: already exists}}}
   /scim/v2/ServiceProviderConfig:
     get: {summary: "SCIM 2.0 — service provider config (honest: patch + filter supported; bulk, etag, sort unsupported)", responses: {"200": {description: ok}}}
+  /v1/signals/receive:
+    post: {summary: "SSF/CAEP receiver — accept one signed SET (RFC 8417, HS256), verify and apply it idempotently; 202 {accepted, event_type, subject, latency_ms, over_target}", responses: {"202": {description: accepted}, "401": {description: bad signature / no secret configured}}}
+  /v1/signals/latency:
+    get: {summary: "SSF/CAEP propagation latency stats vs the 10s target (Tenant Admin / SecOps / Auditor)", responses: {"200": {description: "{count, last_ns, p50_ns, p95_ns, max_ns, over_target_10s, target_ns}"}, "403": {description: forbidden}}}
+  /v1/signals:
+    get: {summary: "List recent SSF/CAEP events, newest first (Tenant Admin / SecOps / Auditor)", responses: {"200": {description: ok}, "403": {description: forbidden}}}
   /v1/audit/sync:
     post: {summary: "Audit sync receive — batch of audit events from a local instance, deduped by event ID (sync token or gateway key)", responses: {"200": {description: "{accepted, duplicates}"}, "401": {description: unauthorized}, "503": {description: sync not configured}}}
   /v1/audit/sync-now:

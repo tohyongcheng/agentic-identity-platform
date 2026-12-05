@@ -17,6 +17,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/signals"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/vault"
 )
@@ -65,6 +66,11 @@ type Broker struct {
 	// Approvals is the step-up workflow service (v0.4a). Nil means a
 	// default service over DB is built lazily.
 	Approvals *approvals.Service
+	// Signals is the SSF/CAEP hub (v0.4d). When set, every Revoke
+	// transmits a CAEP event to local consumers and HTTP receivers
+	// after the state change. Nil means no signalling (v0.4c
+	// behaviour). Transmission failure never fails the revoke.
+	Signals *signals.Hub
 	// Obs is the observability provider (nil = no-op tracing/metrics).
 	Obs *observability.Provider
 }
@@ -448,8 +454,23 @@ func (b *Broker) audit(g *store.Grant, req ExchangeRequest, action, decision, de
 	})
 }
 
-// Revoke cascades: grant | session | agent | user.
-func (b *Broker) Revoke(kind, id, reason string) (n int, err error) {
+// Revoke cascades: grant | session | agent | user. After the state
+// change it transmits a CAEP revocation signal (v0.4d) when a
+// Signals hub is wired in. Transmission failure is recorded in the
+// audit log but never fails the revoke itself.
+func (b *Broker) Revoke(kind, id, reason string) (int, error) {
+	return b.revoke(kind, id, reason, true)
+}
+
+// RevokeFromSignal applies a revocation that arrived as an inbound
+// SSF/CAEP signal (POST /v1/signals/receive). It performs the same
+// state change as Revoke but does NOT re-transmit — otherwise
+// signals would echo forever between two servers.
+func (b *Broker) RevokeFromSignal(kind, id, reason string) (int, error) {
+	return b.revoke(kind, id, reason, false)
+}
+
+func (b *Broker) revoke(kind, id, reason string, transmit bool) (n int, err error) {
 	ctx, span := b.obs().Start(context.Background(), "broker", "broker.revoke",
 		observability.Attr("aip.revoke_kind", kind), observability.Attr("aip.revoke_id", id))
 	defer func() {
@@ -462,11 +483,13 @@ func (b *Broker) Revoke(kind, id, reason string) (n int, err error) {
 	}()
 	now := b.now()
 	n = 0
+	tenantID := ""
 	switch strings.ToLower(kind) {
 	case "grant":
 		if g, ok := b.DB.Grant(id); ok && !g.Revoked {
 			g.Revoked = true
 			g.RevokedReason = reason
+			tenantID = g.TenantID
 			if err := b.DB.PutGrant(g); err != nil {
 				return 0, err
 			}
@@ -476,6 +499,7 @@ func (b *Broker) Revoke(kind, id, reason string) (n int, err error) {
 	case "session":
 		if s, ok := b.DB.Session(id); ok && !s.Revoked {
 			s.Revoked = true
+			tenantID = s.TenantID
 			if err := b.DB.PutSession(s); err != nil {
 				return 0, err
 			}
@@ -484,6 +508,7 @@ func (b *Broker) Revoke(kind, id, reason string) (n int, err error) {
 	case "agent":
 		if a, ok := b.DB.Agent(id); ok && !a.Suspended {
 			a.Suspended = true
+			tenantID = a.TenantID
 			if err := b.DB.PutAgent(a); err != nil {
 				return 0, err
 			}
@@ -503,6 +528,9 @@ func (b *Broker) Revoke(kind, id, reason string) (n int, err error) {
 	case "user":
 		for _, g := range b.DB.ListGrants("") {
 			if g.UserID == id && !g.Revoked {
+				if tenantID == "" {
+					tenantID = g.TenantID
+				}
 				g.Revoked = true
 				g.RevokedReason = reason
 				if err := b.DB.PutGrant(g); err != nil {
@@ -514,6 +542,21 @@ func (b *Broker) Revoke(kind, id, reason string) (n int, err error) {
 		}
 	default:
 		return 0, errors.New("revoke kind must be grant|session|agent|user")
+	}
+	// SSF/CAEP propagation (v0.4d): transmit after the state change,
+	// only when something actually changed. A transmission failure
+	// is audited, never returned — the revoke already happened.
+	if transmit && n > 0 && b.Signals != nil {
+		ev := signals.Event{
+			Type:     signals.EventTypeForKind(kind),
+			Subject:  signals.Subject{Kind: strings.ToLower(kind), ID: id, TenantID: tenantID},
+			Reason:   reason,
+			Actor:    "control-plane",
+			IssuedAt: now,
+		}
+		if err := b.Signals.Transmit(context.Background(), ev); err != nil {
+			b.DB.AuditAppend(&store.AuditEvent{ID: fmt.Sprintf("evt_%d", now.UnixNano()), Timestamp: now, TenantID: tenantID, Actor: "control-plane", GrantID: id, Action: "signal_transmit", Decision: "deny", Detail: "signal delivery failed (revoke still applied): " + err.Error()})
+		}
 	}
 	return n, nil
 }
