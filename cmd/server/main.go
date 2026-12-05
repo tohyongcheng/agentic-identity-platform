@@ -419,6 +419,7 @@ func main() {
 		Sessions: auth.NewSessionManager(os.Getenv("AIP_SESSION_SECRET")),
 		Adapters: adapters.NewRegistry(
 			adapters.NewLocalAdapter(filepath.Join(*dataDir, "sandboxes")),
+			adapters.NewDockerFromEnv(),
 			adapters.NewNorthflankFromEnv(),
 			adapters.NewE2BFromEnv(),
 			adapters.NewDaytonaFromEnv(),

@@ -1,6 +1,6 @@
 # Agentic Identity Platform
 
-> **v0.4.3.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
+> **v0.5.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
 
 Apache 2.0 · Go (stdlib only) · No Kubernetes required · Runs on a laptop or in BYOC.
 
@@ -91,11 +91,13 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 |---|---|
 | Real OAuth providers (GitHub/Google/Slack) | Implemented (connect flow, audience routing, loud failure when unconfigured); provider-side revocation on revoke is v0.4 |
 | SCIM provisioning | Implemented (Users/Groups, deprovision cascade); bulk + wider filters are v0.4 |
-| Postgres store | `store.Store` interface; file DB default, Postgres via `DATABASE_URL` — live conformance not yet run (no Postgres in the dev VM) |
+| Postgres store | `store.Store` interface; file DB default, Postgres via `DATABASE_URL` — live conformance run green 2026-12-05 against local Postgres 16.15 (fresh DB required per run) |
 | SPIRE / SPIFFE SVIDs | Real gRPC Workload API client (go-spiffe v2.6.0, v0.4d); not yet tested against a live SPIRE agent (no agent in the dev VM) |
 | SSF/CAEP revocation | Implemented (v0.4d): signed SETs, revocation cache, latency measurement; no retry queue, no persistent jti replay store yet |
 | OPA/Cedar policy engine | Built-in (default), OPA client, Cedar-compatible subset — all fail closed |
 | E2B/Daytona/Modal/Vercel/Cloudflare/Microsandbox adapters | Written, not live-tested (no credentials) |
+| Docker adapter | **Implemented in v0.5 with real Engine API calls** (create/attest/inject/destroy live-tested; container start blocked in this VM — runc `setns` denied — see `docs/adapters/docker.md`) |
+| Conformance + portability suite | **Implemented in v0.5** (`internal/conformance`): no-secret-in-sandbox, secret-scan, destroy-removes, cross-tenant, two-adapter portability — see `docs/conformance.md` |
 | Live Northflank / E2B / Daytona / Modal / Vercel / Cloudflare / Microsandbox API calls | Adapters record sessions + return egress config; live API calls are v0.4 |
 | Audit sync to team server (local mode) | Implemented (watermarked, deduped, tested); **signed audit (hash chain) implemented in v0.4c** — see `docs/audit.md` |
 | Secure Enclave / TPM-backed keys | Keychain / Secret Service where available; v0.1 reports the actual backend honestly |
@@ -103,7 +105,7 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 | Rate limiting / abuse controls | Implemented in v0.4b — per-agent/grant/destination token buckets, 429 + Retry-After, breach audited + metered; see `docs/rate-limiting.md` |
 | Master-key / DEK rotation (built-in vault) | Implemented in v0.4e — per-team DEK rotation, master-key rotation re-wrapping all DEKs, crypto-shredding; no restart — see `docs/secrets.md` |
 | Sub-agent chain verification | Implemented in v0.4e — broker verifies `act_chain`, mints with the intersection of every hop's live grants, per-tenant depth (default 3, max 10) — see `docs/chain.md` |
-| Docker Compose | **Not tested — Docker is not installed in this VM**; run it on a machine with Docker before relying on it |
+| Docker Compose | **Tested in v0.5** — see `docs/deployment.md` for the result and the host-network workaround this VM needed |
 
 ## Enterprise readiness
 

@@ -301,9 +301,9 @@ func TestPostgresErrorPropagation(t *testing.T) {
 }
 
 // TestPostgresLiveConformance runs the same contract against a real
-// Postgres when DATABASE_URL is set. It is SKIPPED in this VM (no
-// Postgres available) — do not claim live Postgres testing unless
-// this test has actually run green.
+// Postgres when DATABASE_URL is set. It is SKIPPED without one. It
+// was first run green on 2026-12-05 against local Postgres 16
+// (postgres://aip@127.0.0.1:5432/aip_test) — see docs/postgres.md.
 func TestPostgresLiveConformance(t *testing.T) {
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {

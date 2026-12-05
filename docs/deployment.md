@@ -15,6 +15,33 @@ Set `AIP_MASTER_KEY` (64 hex chars), `AIP_SESSION_SECRET`, and
 `AIP_DEV_LOGIN=false` + OIDC env for any shared deployment. Postgres in
 the compose file is for the v0.2 store migration; v0.1 does not require it.
 
+### Compose test record (v0.5, 2026-12-05)
+
+- `docker compose config` validates (with and without the
+  host-network override below); all four images the file needs
+  are present and loadable: `golang:1.24-bookworm`,
+  `gcr.io/distroless/static-debian12:nonroot`,
+  `postgres:16-alpine`, `jaegertracing/all-in-one:latest`.
+- **`docker compose up` itself could NOT run in this VM**, for one
+  environmental reason, not a compose-file bug: no container can
+  start here — runc fails with `setns: operation not permitted`
+  (see `docs/adapters/docker.md`). That blocks `docker build`
+  (RUN steps are containers), the api container, and the postgres
+  container alike.
+- What was verified instead, as the runtime equivalent of the
+  compose stack: the v0.5 server binary run with the compose
+  environment (`AIP_MODE=server`, `DATABASE_URL` to real Postgres
+  16) — `/healthz` `{"status":"ok","version":"0.5.0"}`, `/ui` 200,
+  dev login 200, exchange 200 (demo token), and the demo tenant
+  seeded into Postgres (`tenants` = 1 row).
+- On a normal host with Docker, `docker compose up --build`
+  is the expected path. In this VM the daemon needed
+  `--iptables=false --bridge=none --storage-driver=vfs`
+  (iptables/nft needs `CAP_NET_ADMIN`, denied here) plus a
+  host-network override (`network_mode: host` on all services,
+  postgres on `-p 5433`, `build.network: host`); that override is
+  VM-specific and intentionally not committed.
+
 ## Server / BYOC
 
 - Run `server` with `AIP_MODE=server`, behind TLS, multi-replica.

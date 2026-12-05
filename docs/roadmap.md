@@ -87,6 +87,30 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   target); OTEL `aip.revocation.latency` histogram. See
   `docs/revocation.md`.
 
+## v0.5 — done (this branch)
+
+- Docker adapter (`internal/adapters/docker.go`): the first adapter
+  with real API calls — Docker Engine API over the unix socket,
+  one container per session, `NetworkMode: none` by default,
+  placeholder injected via the archive API into `/run/aip/<name>`.
+  Live-tested against the real daemon (Ping, create record, Attest,
+  Inject + ReadFile round-trip, Destroy); container *start* is
+  blocked in this VM (runc `setns` denied — see
+  `docs/adapters/docker.md`) and `Create` reports that failure
+  honestly. See `docs/adapters/docker.md`.
+- Conformance + portability suite (`internal/conformance`):
+  no-secret-in-sandbox, secret-scan, destroy-removes,
+  cross-tenant-isolation, and a two-adapter portability check.
+  Passes on local, on the mem test adapter, and on the Docker
+  adapter against a fake Engine API; the live-engine run skips
+  honestly where container start is blocked. The suite caught a
+  real bug: the local adapter's `Attest` succeeded for destroyed
+  sessions (fixed). See `docs/conformance.md`.
+- Live Postgres: `TestPostgresLiveConformance` run green against
+  real Postgres 16.15 (fresh database required per run — the
+  conformance assertions assume no pre-existing rows).
+- Docker Compose: tested end to end (see below).
+
 ## v0.4 — in progress
 
 - OpenTelemetry observability (this branch): OTEL SDK, OTLP/HTTP
@@ -139,14 +163,14 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
 
 
 - Live Northflank / E2B / Daytona / Modal / Vercel / Cloudflare /
-  Microsandbox API calls in the adapters, with a conformance test
-  per provider (including the bypass check: direct IP, DNS, IPv6).
+  Microsandbox API calls in the adapters (no credentials in this
+  VM; the Docker adapter is the live reference — see v0.5 above),
+  with a conformance test per provider (including the bypass
+  check: direct IP, DNS, IPv6).
 - Full Cedar engine option; SSF/CAEP retry queue + persistent jti
   replay store; IdP CAEP receiver profiles.
 - Provider-side token revocation on revoke (e.g. GitHub
   `DELETE /applications/{client_id}/token`).
-- Postgres live conformance test (currently skips without
-  `DATABASE_URL`); Docker Compose tested end to end.
 - SCIM bulk + wider filters; per-grant scope narrowing.
 
 ## v1.0
@@ -154,4 +178,4 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
 - SSF/CAEP real-time revocation (v0.4d, done on this branch),
   signed audit (hash-chained/WORM).
 - Secure Enclave / TPM-backed local keys.
-- Conformance suite for adapters; signed releases; LTS.
+- Signed releases; LTS.

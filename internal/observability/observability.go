@@ -357,7 +357,7 @@ func otlpMetricOpts(cfg Config) []otlpmetrichttp.Option {
 }
 
 // Version is the platform version reported as service.version.
-const Version = "0.4.3"
+const Version = "0.5.0"
 
 func newLogger() *slog.Logger {
 	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
