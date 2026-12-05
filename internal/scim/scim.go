@@ -17,12 +17,15 @@
 package scim
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
+	"go.opentelemetry.io/otel/trace"
 )
 
 var (
@@ -62,6 +65,16 @@ type Service struct {
 	// TenantID is the tenant SCIM provisions into. Required when
 	// Token is set.
 	TenantID string
+	// Obs is the observability provider (nil = no-op). Spans carry
+	// user/team IDs only — never an email address.
+	Obs *observability.Provider
+}
+
+// trace starts a SCIM span; the caller must End the returned span.
+func (s *Service) trace(op string) (context.Context, trace.Span) {
+	ctx, span := s.Obs.Start(context.Background(), "scim", "scim."+op,
+		observability.Tenant(s.TenantID), observability.Operation(op))
+	return ctx, span
 }
 
 func (s *Service) checkToken(token string) error {
@@ -160,7 +173,17 @@ type CreateUserRequest struct {
 	Role   string     `json:"role"` // non-standard convenience field; groups win if both given
 }
 
-func (s *Service) CreateUser(token string, req CreateUserRequest) (*UserResource, error) {
+func (s *Service) CreateUser(token string, req CreateUserRequest) (res *UserResource, err error) {
+	ctx, span := s.trace("create_user")
+	defer func() {
+		if err != nil {
+			s.Obs.RecordError(ctx, span, "scim", "create_user", err)
+			s.Obs.RecordSCIM(ctx, "create_user", "error")
+		} else {
+			s.Obs.RecordSCIM(ctx, "create_user", "allow")
+		}
+		span.End()
+	}()
 	if err := s.checkToken(token); err != nil {
 		return nil, err
 	}
@@ -217,8 +240,9 @@ func (s *Service) CreateUser(token string, req CreateUserRequest) (*UserResource
 	if err := s.DB.PutUser(u); err != nil {
 		return nil, err
 	}
-	res := s.toResource(u)
-	return &res, nil
+	r := s.toResource(u)
+	res = &r
+	return res, nil
 }
 
 func sanitize(s string) string {
@@ -289,7 +313,18 @@ type PatchOperation struct {
 
 // PatchUser applies SCIM PATCH operations. Supported paths: active,
 // userName, name.givenName, name.familyName, emails, groups, role.
-func (s *Service) PatchUser(token, id string, ops []PatchOperation) (*UserResource, error) {
+func (s *Service) PatchUser(token, id string, ops []PatchOperation) (res *UserResource, err error) {
+	ctx, span := s.trace("patch_user")
+	defer func() {
+		if err != nil {
+			s.Obs.RecordError(ctx, span, "scim", "patch_user", err)
+			s.Obs.RecordSCIM(ctx, "patch_user", "error")
+		} else {
+			s.Obs.RecordSCIM(ctx, "patch_user", "allow")
+		}
+		span.End()
+	}()
+	span.SetAttributes(observability.User(id))
 	if err := s.checkToken(token); err != nil {
 		return nil, err
 	}
@@ -316,8 +351,9 @@ func (s *Service) PatchUser(token, id string, ops []PatchOperation) (*UserResour
 	if err := s.DB.PutUser(u); err != nil {
 		return nil, err
 	}
-	res := s.toResource(u)
-	return &res, nil
+	r := s.toResource(u)
+	res = &r
+	return res, nil
 }
 
 func (s *Service) applyPatch(u *store.User, op PatchOperation) error {
@@ -427,7 +463,18 @@ func (s *Service) deprovisionLocked(u *store.User) error {
 // DeleteUser deprovisions a user (SCIM DELETE semantics): the user
 // record stays for audit, is marked deprovisioned, and all their
 // grants are revoked. It never hard-deletes.
-func (s *Service) DeleteUser(token, id string) error {
+func (s *Service) DeleteUser(token, id string) (err error) {
+	ctx, span := s.trace("delete_user")
+	defer func() {
+		if err != nil {
+			s.Obs.RecordError(ctx, span, "scim", "delete_user", err)
+			s.Obs.RecordSCIM(ctx, "delete_user", "error")
+		} else {
+			s.Obs.RecordSCIM(ctx, "delete_user", "allow")
+		}
+		span.End()
+	}()
+	span.SetAttributes(observability.User(id))
 	if err := s.checkToken(token); err != nil {
 		return err
 	}

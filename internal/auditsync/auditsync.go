@@ -25,12 +25,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
 	"time"
 
+	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 )
 
@@ -41,6 +43,8 @@ type Syncer struct {
 	Token         string // bearer token for the team server (AIP_TEAM_SERVER_TOKEN)
 	HTTPClient    *http.Client
 	WatermarkPath string // "" = in-memory watermark only
+	// Obs is the observability provider (nil = no-op).
+	Obs *observability.Provider
 
 	mu           sync.Mutex
 	lastSyncedID string
@@ -133,8 +137,13 @@ func (s *Syncer) LastError() string {
 // number of events accepted. On any failure it returns 0 and an
 // error, and the watermark is unchanged so the next Sync retries.
 func (s *Syncer) Sync(ctx context.Context) (int, error) {
+	ctx, span := s.Obs.Start(ctx, "auditsync", "auditsync.sync",
+		observability.Attr("aip.team_server_host", hostOf(s.TeamServerURL)))
+	defer span.End()
 	if s.TeamServerURL == "" {
-		return 0, fmt.Errorf("audit sync: no team server configured (AIP_TEAM_SERVER)")
+		err := fmt.Errorf("audit sync: no team server configured (AIP_TEAM_SERVER)")
+		s.Obs.RecordError(ctx, span, "auditsync", "sync", err)
+		return 0, err
 	}
 	events := s.DB.AuditList("", 10000)
 	// AuditList is newest-first; sync oldest-first.
@@ -177,6 +186,8 @@ func (s *Syncer) Sync(ctx context.Context) (int, error) {
 	resp, err := s.client().Do(req)
 	if err != nil {
 		s.setError(err.Error())
+		s.Obs.RecordError(ctx, span, "auditsync", "sync", err)
+		s.Obs.RecordAuditSync(ctx, "error", 0)
 		return 0, fmt.Errorf("audit sync: %w", err)
 	}
 	defer resp.Body.Close()
@@ -184,6 +195,8 @@ func (s *Syncer) Sync(ctx context.Context) (int, error) {
 	if resp.StatusCode != http.StatusOK {
 		msg := fmt.Sprintf("team server returned %d: %s", resp.StatusCode, string(body))
 		s.setError(msg)
+		s.Obs.RecordError(ctx, span, "auditsync", "sync", fmt.Errorf("%s", msg))
+		s.Obs.RecordAuditSync(ctx, "error", 0)
 		return 0, fmt.Errorf("audit sync: %s", msg)
 	}
 	var result struct {
@@ -199,7 +212,16 @@ func (s *Syncer) Sync(ctx context.Context) (int, error) {
 	s.lastError = ""
 	s.mu.Unlock()
 	s.saveWatermark()
+	s.Obs.RecordAuditSync(ctx, "allow", result.Accepted)
 	return result.Accepted, nil
+}
+
+func hostOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 func (s *Syncer) setError(msg string) {

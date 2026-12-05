@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agentic Identity Platform API
-  version: 0.3.0
+  version: 0.4.0
   description: |
     Provider-agnostic agentic identity security. Token exchange (RFC 8693-style),
     machine-secret minting, cascading revocation, multi-tenancy, policy and
@@ -12,7 +12,7 @@ servers:
 paths:
   /healthz:
     get:
-      summary: Health check
+      summary: Health check (includes observability status — see docs/observability.md)
       responses: {"200": {description: ok}}
   /v1/local/status:
     get:

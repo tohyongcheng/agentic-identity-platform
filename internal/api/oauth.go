@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
 )
 
@@ -49,6 +50,11 @@ func (s *Server) OAuthCallback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "unknown_provider", "no OAuth provider configured with that name")
 		return
 	}
+	// Traced: provider name only — the code and refresh token are
+	// never recorded in a span, metric or log.
+	ctx, span := s.Obs.Start(r.Context(), "api", "oauth.callback",
+		observability.ProviderName(name), observability.User(u.ID), observability.Tenant(u.TenantID))
+	defer span.End()
 	// State check (CSRF): the callback state must match the cookie.
 	state := r.URL.Query().Get("state")
 	if sc, err := r.Cookie("aip_oauth_state"); err != nil || sc.Value == "" || sc.Value != state {
@@ -66,6 +72,8 @@ func (s *Server) OAuthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	refresh, err := p.ExchangeCode(code, verifier)
 	if err != nil {
+		s.Obs.RecordError(ctx, span, "api", "oauth_callback", err)
+		s.Obs.RecordOAuthCallback(ctx, name, "error")
 		writeErr(w, 502, "oauth_exchange_failed", err.Error())
 		return
 	}
@@ -95,5 +103,6 @@ func (s *Server) OAuthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(u, u.TenantID, "connection_create", "allow", "provider="+name+" (oauth connect)")
+	s.Obs.RecordOAuthCallback(ctx, name, "allow")
 	http.Redirect(w, r, "/ui", http.StatusFound)
 }

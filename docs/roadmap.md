@@ -34,7 +34,14 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   no live API calls claimed). See
   `docs/adapters/modal-vercel-cloudflare-microsandbox.md`.
 
-## v0.4
+## v0.4 — in progress
+
+- OpenTelemetry observability (this branch): OTEL SDK, OTLP/HTTP
+  + stdout exporters, traces across HTTP/broker/gateway/vault/
+  SCIM/OAuth/audit-sync/adapters, metrics, trace-correlated
+  structured logs, `/healthz` OTEL status, graceful shutdown so
+  the batcher flushes. See `docs/observability.md`.
+
 
 - Live Northflank / E2B / Daytona / Modal / Vercel / Cloudflare /
   Microsandbox API calls in the adapters, with a conformance test
