@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agentic Identity Platform API
-  version: 0.4.0
+  version: 0.5.0
   description: |
     Provider-agnostic agentic identity security. Token exchange (RFC 8693-style),
     machine-secret minting, cascading revocation, multi-tenancy, policy and
@@ -93,7 +93,7 @@ paths:
         - {name: grant_id, in: query, schema: {type: string}}
       responses: {"200": {description: "{approvals: [Approval]}"}}
     post:
-      summary: Open a step-up approval manually (the normal path is automatic: a PDP step-up returns 202 with approval_id)
+      summary: "Open a step-up approval manually (the normal path is automatic: a PDP step-up returns 202 with approval_id)"
       requestBody:
         required: true
         content:
@@ -190,7 +190,7 @@ paths:
   /auth/dev-login:
     post: {summary: "Dev login (only when AIP_DEV_LOGIN=true)", responses: {"200": {description: ok}, "403": {description: dev login disabled}}}
   /auth/login:
-    get: {summary: OIDC login redirect (?provider=entra|okta|google|generic), responses: {"302": {description: redirect to IdP}}}
+    get: {summary: "OIDC login redirect (?provider=entra|okta|google|generic)", responses: {"302": {description: redirect to IdP}}}
   /auth/callback:
     get: {summary: OIDC callback, responses: {"302": {description: redirect to /ui}}}
   /v1/me:

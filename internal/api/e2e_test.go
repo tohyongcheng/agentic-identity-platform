@@ -285,7 +285,19 @@ func TestE2ELaptopMode(t *testing.T) {
 
 	dataDir := filepath.Join(dir, "data")
 	cmd := exec.Command(bin, "--mode=local", "--addr", "127.0.0.1:"+itoa(port), "--data-dir", dataDir)
-	cmd.Env = append(os.Environ(), "AIP_DEV_LOGIN=true")
+	// The subprocess must not inherit DATABASE_URL from the test
+	// environment: a full-suite run with DATABASE_URL set for the
+	// live Postgres conformance test would otherwise make this
+	// laptop-mode server connect to (and seed) that database,
+	// breaking the conformance assertions that assume an empty DB.
+	env := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "DATABASE_URL=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env, "AIP_DEV_LOGIN=true")
 	cmd.Dir = dir
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

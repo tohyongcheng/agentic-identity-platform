@@ -35,12 +35,15 @@ persisted** (only lease metadata), matching the in-memory store.
   newest-first + limit, lease value never readable back.
 - **Live conformance** (`TestPostgresLiveConformance`): runs the
   same contract against a real Postgres when `DATABASE_URL` is
-  set. **It is SKIPPED in this VM — no Postgres, psql or Docker
-  was available — and is not claimed as run.** Run it before
-  relying on Postgres in production:
+  set. **First run green 2026-12-05 against local Postgres 16.15**
+  (Ubuntu, `postgres://aip@127.0.0.1:5432/aip_test`). It needs a
+  **fresh/empty database**: the conformance assertions assume no
+  pre-existing rows, so re-running against a used database fails
+  the audit tenant-isolation check on leftover data — drop and
+  recreate the database (or use a fresh one) before each run:
   ```sh
   docker compose up postgres   # or any Postgres 16
-  DATABASE_URL=postgres://aip:aip-password@localhost:5432/aip \
+  DATABASE_URL=postgres://aip:aip-password@127.0.0.1:5432/aip_test?sslmode=disable \
     go test ./internal/store/ -run TestPostgresLiveConformance -v
   ```
 - **Driver**: `github.com/jackc/pgx/v5/stdlib` (BSD, free) via

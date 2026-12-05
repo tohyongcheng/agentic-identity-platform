@@ -60,10 +60,25 @@ func (a *LocalAdapter) Create(sessionID, tenantID, image string) (string, error)
 }
 func (a *LocalAdapter) Destroy(sessionID string) error { return os.RemoveAll(a.dir(sessionID)) }
 func (a *LocalAdapter) Attest(sessionID string) (string, error) {
+	if _, err := os.Stat(a.dir(sessionID)); err != nil {
+		return "", fmt.Errorf("local attest %s: %w", sessionID, err)
+	}
 	return "local-dev: no attestation evidence", nil
 }
 func (a *LocalAdapter) InjectPlaceholder(sessionID, name, placeholder string) error {
 	return os.WriteFile(filepath.Join(a.dir(sessionID), name), []byte(placeholder), 0o600)
+}
+
+// ReadFile returns the content of a placeholder file in the session
+// dir. It is used by the conformance suite (internal/conformance) to
+// prove the placeholder — and never the real secret — is what the
+// sandbox holds. It is not part of the Adapter interface.
+func (a *LocalAdapter) ReadFile(sessionID, name string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(a.dir(sessionID), name))
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 func (a *LocalAdapter) RouteEgress(sessionID string) (string, error) { return "", nil }
 func (a *LocalAdapter) Observe(sessionID string) ([]string, error) {
