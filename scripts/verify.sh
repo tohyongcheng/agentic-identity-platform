@@ -210,7 +210,10 @@ check "server-ready-healthz" "[ $READY = 1 ]"
 HEALTH_BODY="$TMPDIR_VERIFY/health.json"
 curl -s "$BASE/healthz" -o "$HEALTH_BODY"
 save_evidence "healthz" "$HEALTH_BODY"
-check "doctor-version-0.4.0" "grep -q '\"version\":\"0.4.0\"' $HEALTH_BODY"
+# The expected version is read from the repo, not hardcoded: the
+# harness must keep passing as the platform version advances.
+EXPECTED_VERSION=$(grep -o 'const Version = "[^"]*"' internal/observability/observability.go | cut -d'"' -f2)
+check "doctor-version-$EXPECTED_VERSION" "grep -q '\"version\":\"$EXPECTED_VERSION\"' $HEALTH_BODY"
 check "doctor-otel-stdout" "grep -q '\"exporter\":\"stdout\"' $HEALTH_BODY"
 check "doctor-local-mode" "grep -q '\"mode\":\"local\"' $HEALTH_BODY"
 
