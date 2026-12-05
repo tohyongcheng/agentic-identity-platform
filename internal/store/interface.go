@@ -60,6 +60,7 @@ type Store interface {
 
 	PutSession(*Session) error
 	Session(id string) (*Session, bool)
+	ListSessions(tenantID string) []*Session // v1.0: sessions resource
 
 	PutLease(*Lease) error
 	Lease(id string) (*Lease, bool)

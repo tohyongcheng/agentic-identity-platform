@@ -105,6 +105,13 @@ func runStoreConformance(t *testing.T, s Store) {
 	} else if p.RateLimitPerMinute != 30 || p.RateLimitBurst != 5 || p.RateLimitPerGrantPerMinute != 15 || p.RateLimitPerDestinationPerMin != 10 {
 		t.Fatalf("policy rate limits must round-trip, got %+v", p)
 	}
+	// v1.0 per-team policy: TeamID and MaxCallsPerDay round-trip.
+	if err := s.PutPolicy(&Policy{ID: "pol-team", TenantID: "tnt-a", TeamID: "team-1", Name: "team-1", AllowedTools: []string{"http.fetch"}, MaxCallsPerDay: 50, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := s.Policy("pol-team"); !ok || p.TeamID != "team-1" || p.MaxCallsPerDay != 50 {
+		t.Fatalf("team policy must round-trip, got %+v %v", p, ok)
+	}
 
 	// Sessions: call-count mutation must persist via PutSession.
 	if err := s.PutSession(&Session{ID: "ses", AgentID: "agt", TenantID: "tnt-a", UserID: "u1", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
@@ -117,6 +124,13 @@ func runStoreConformance(t *testing.T, s Store) {
 	}
 	if sess2, _ := s.Session("ses"); sess2.CallCount != 3 {
 		t.Fatal("session call count must persist")
+	}
+	// v1.0: ListSessions is tenant-isolated.
+	if got := s.ListSessions("tnt-a"); len(got) != 1 || got[0].ID != "ses" {
+		t.Fatalf("ListSessions must return the tenant's sessions, got %+v", got)
+	}
+	if got := s.ListSessions("tnt-b"); len(got) != 0 {
+		t.Fatal("ListSessions must not leak across tenants")
 	}
 
 	// Leases: value is never persisted.
@@ -304,6 +318,8 @@ func TestPostgresErrorPropagation(t *testing.T) {
 // Postgres when DATABASE_URL is set. It is SKIPPED without one. It
 // was first run green on 2026-12-05 against local Postgres 16
 // (postgres://aip@127.0.0.1:5432/aip_test) — see docs/postgres.md.
+// A live Postgres 16 is available in the dev VM (see
+// docs/postgres.md); run it with a fresh database per run.
 func TestPostgresLiveConformance(t *testing.T) {
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {

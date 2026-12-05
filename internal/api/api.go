@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tohyongcheng/agentic-identity-platform/internal/adapters"
@@ -19,6 +20,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auditsync"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/idempotency"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/oauthproviders"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
@@ -76,6 +78,48 @@ type Server struct {
 	// Registry is the tool/agent registry (v0.5b). Nil means no
 	// tools are registered and gateway calls keep legacy behaviour.
 	Registry *registry.Registry
+	// Idempotency is the Idempotency-Key replay store for the
+	// minting endpoints (v1.0). Nil is lazily replaced by a new
+	// in-memory store; cmd/server wires one explicitly.
+	Idempotency *idempotency.Store
+	idemOnce    sync.Once
+}
+
+func (s *Server) idemStore() *idempotency.Store {
+	s.idemOnce.Do(func() {
+		if s.Idempotency == nil {
+			s.Idempotency = idempotency.New()
+		}
+	})
+	return s.Idempotency
+}
+
+// idemReplay writes a stored response and returns true when the
+// request carries an Idempotency-Key whose response was already
+// minted. Only successful (200) responses are ever stored.
+func (s *Server) idemReplay(w http.ResponseWriter, r *http.Request, endpoint, tenantID string) (string, bool) {
+	key := r.Header.Get("Idempotency-Key")
+	if key == "" || tenantID == "" {
+		return "", false
+	}
+	if status, body, ok := s.idemStore().Get(idempotency.Key(endpoint, tenantID, key)); ok {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Idempotency-Replayed", "true")
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+		return key, true
+	}
+	return key, false
+}
+
+// idemRecord stores a successful response under the client's key.
+// body must be the exact bytes written to the client (see
+// writeJSONRaw) so a replay is byte-identical.
+func (s *Server) idemRecord(r *http.Request, endpoint, tenantID, clientKey string, status int, body []byte) {
+	if clientKey == "" || tenantID == "" {
+		return
+	}
+	s.idemStore().Put(idempotency.Key(endpoint, tenantID, clientKey), status, body)
 }
 
 func NewID(prefix string) string {
@@ -88,6 +132,17 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
+}
+
+// writeJSONRaw writes pre-marshalled JSON bytes exactly as given.
+// Handlers that record idempotency responses marshal once (with the
+// trailing newline writeJSON's encoder would add), store those exact
+// bytes and write them, so a replay is byte-identical to the first
+// response.
+func writeJSONRaw(w http.ResponseWriter, status int, body []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
 }
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
@@ -291,6 +346,17 @@ func (s *Server) Exchange(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request", err.Error())
 		return
 	}
+	// Idempotency-Key (v1.0): replay a stored 200 instead of
+	// minting a second token. The tenant comes from the grant, so
+	// a key can never replay across tenants.
+	tenantID := ""
+	if g, ok := s.DB.Grant(req.GrantID); ok {
+		tenantID = g.TenantID
+	}
+	clientKey, replayed := s.idemReplay(w, r, "/v1/exchange", tenantID)
+	if replayed {
+		return
+	}
 	res, err := s.Broker.Exchange(req)
 	if err != nil {
 		var stepUp *broker.StepUpError
@@ -315,7 +381,14 @@ func (s *Server) Exchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Never include a refresh token in the response (there is none here by design).
-	writeJSON(w, 200, res)
+	body, err := json.Marshal(res)
+	if err != nil {
+		writeErr(w, 500, "mint_failed", err.Error())
+		return
+	}
+	body = append(body, '\n')
+	s.idemRecord(r, "/v1/exchange", tenantID, clientKey, 200, body)
+	writeJSONRaw(w, 200, body)
 }
 
 func (s *Server) Mint(w http.ResponseWriter, r *http.Request) {
@@ -335,12 +408,26 @@ func (s *Server) Mint(w http.ResponseWriter, r *http.Request) {
 	if body.TTLSeconds <= 0 || body.TTLSeconds > 3600 {
 		body.TTLSeconds = 900
 	}
+	// Idempotency-Key (v1.0): a retry with the same key returns the
+	// original lease instead of minting a second live secret.
+	clientKey, replayed := s.idemReplay(w, r, "/v1/mint", body.TenantID)
+	if replayed {
+		return
+	}
 	lease, err := s.Broker.MintLease(body.TenantID, body.AgentID, body.Kind, time.Duration(body.TTLSeconds)*time.Second)
 	if err != nil {
 		writeErr(w, 500, "mint_failed", err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"lease_id": lease.ID, "kind": lease.Kind, "expires_at": lease.ExpiresAt, "value": lease.Value, "note": "value is shown once; it is not persisted"})
+	resp := map[string]any{"lease_id": lease.ID, "kind": lease.Kind, "expires_at": lease.ExpiresAt, "value": lease.Value, "note": "value is shown once; it is not persisted"}
+	respBody, err := json.Marshal(resp)
+	if err != nil {
+		writeErr(w, 500, "mint_failed", err.Error())
+		return
+	}
+	respBody = append(respBody, '\n')
+	s.idemRecord(r, "/v1/mint", body.TenantID, clientKey, 200, respBody)
+	writeJSONRaw(w, 200, respBody)
 }
 
 func (s *Server) Revoke(w http.ResponseWriter, r *http.Request) {
@@ -497,7 +584,9 @@ func (s *Server) listTenants(w http.ResponseWriter, r *http.Request) {
 			out = append(out, t)
 		}
 	}
-	writeJSON(w, 200, map[string]any{"tenants": out})
+	p := parsePage(r)
+	page, next := paginate(out, func(t *store.Tenant) string { return t.ID }, p)
+	writeJSON(w, 200, map[string]any{"tenants": page, "next_cursor": next})
 }
 
 func (s *Server) createTenant(w http.ResponseWriter, r *http.Request) {
@@ -577,11 +666,14 @@ func (s *Server) listGeneric(w http.ResponseWriter, r *http.Request, kind string
 	if u == nil {
 		return
 	}
+	p := parsePage(r)
 	switch kind {
 	case "teams":
-		writeJSON(w, 200, map[string]any{"teams": s.DB.ListTeams(u.TenantID)})
+		page, next := paginate(s.DB.ListTeams(u.TenantID), func(t *store.Team) string { return t.ID }, p)
+		writeJSON(w, 200, map[string]any{"teams": page, "next_cursor": next})
 	case "agents":
-		writeJSON(w, 200, map[string]any{"agents": s.DB.ListAgents(u.TenantID)})
+		page, next := paginate(s.DB.ListAgents(u.TenantID), func(a *store.Agent) string { return a.ID }, p)
+		writeJSON(w, 200, map[string]any{"agents": page, "next_cursor": next})
 	case "grants":
 		var out []*store.Grant
 		for _, g := range s.DB.ListGrants(u.TenantID) {
@@ -589,7 +681,8 @@ func (s *Server) listGeneric(w http.ResponseWriter, r *http.Request, kind string
 				out = append(out, g)
 			}
 		}
-		writeJSON(w, 200, map[string]any{"grants": out})
+		page, next := paginate(out, func(g *store.Grant) string { return g.ID }, p)
+		writeJSON(w, 200, map[string]any{"grants": page, "next_cursor": next})
 	case "connections":
 		var out []map[string]any
 		for _, c := range s.DB.ListConnections(u.TenantID) {
@@ -598,11 +691,16 @@ func (s *Server) listGeneric(w http.ResponseWriter, r *http.Request, kind string
 				out = append(out, map[string]any{"id": c.ID, "tenant_id": c.TenantID, "user_id": c.UserID, "provider": c.Provider, "scopes": c.Scopes, "created_at": c.CreatedAt})
 			}
 		}
-		writeJSON(w, 200, map[string]any{"connections": out})
+		page, next := paginate(out, func(c map[string]any) string { return c["id"].(string) }, p)
+		writeJSON(w, 200, map[string]any{"connections": page, "next_cursor": next})
 	case "policies":
-		writeJSON(w, 200, map[string]any{"policies": s.policiesFor(u.TenantID)})
+		page, next := paginate(s.policiesFor(u.TenantID), func(pol *store.Policy) string { return pol.ID }, p)
+		writeJSON(w, 200, map[string]any{"policies": page, "next_cursor": next})
 	case "audit":
-		writeJSON(w, 200, map[string]any{"audit": s.DB.AuditList(u.TenantID, 200)})
+		// AuditList is newest-first and capped at 200 by the store;
+		// pagination here pages within that window.
+		page, next := paginate(s.DB.AuditList(u.TenantID, 200), func(e *store.AuditEvent) string { return e.ID }, p)
+		writeJSON(w, 200, map[string]any{"audit": page, "next_cursor": next})
 	}
 }
 
@@ -971,6 +1069,13 @@ func (s *Server) Routes(mux *http.ServeMux) {
 			s.listGeneric(w, r, "connections")
 		}
 	})
+	// v1.0 resources (spec §13): sessions, revocations,
+	// permission-sets, tools (derived views where noted).
+	mux.HandleFunc("/v1/sessions", s.listSessions)
+	mux.HandleFunc("/v1/sessions/", s.getSession)
+	mux.HandleFunc("/v1/revocations", s.listRevocations)
+	mux.HandleFunc("/v1/permission-sets", s.listPermissionSets)
+	mux.HandleFunc("/v1/policy-tools", s.listPolicyTools)
 	mux.HandleFunc("/v1/sandbox/create", s.sandboxCreate)
 	mux.HandleFunc("/v1/sandbox/", s.sandboxDestroy)
 }

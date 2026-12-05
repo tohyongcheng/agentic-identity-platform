@@ -128,7 +128,13 @@ func (s *Server) executeToolCall(ctx context.Context, req toolCallRequest) (*too
 		DownstreamMethod: req.Method, DownstreamURL: req.URL}
 	// 2. PDP decision (fail closed), unless resuming an approval.
 	if req.ApprovalID == "" {
-		dec := s.pdp().Evaluate(s.policiesFor(grant.TenantID), policy.Request{AgentID: req.AgentID, SessionID: req.SessionID, TenantID: grant.TenantID, GrantID: grant.ID, Tool: req.Tool, Destination: req.Audience})
+		// v1.0: team-scoped policies apply only to the agent's team;
+		// the PDP narrows conjunctively, never widens.
+		teamID := ""
+		if a, ok := s.DB.Agent(grant.AgentID); ok {
+			teamID = a.TeamID
+		}
+		dec := s.pdp().Evaluate(s.policiesFor(grant.TenantID), policy.Request{AgentID: req.AgentID, SessionID: req.SessionID, TenantID: grant.TenantID, TeamID: teamID, GrantID: grant.ID, Tool: req.Tool, Destination: req.Audience})
 		if dec.Decision == policy.StepUp {
 			// Delegate to Exchange: it creates the pending approval
 			// and returns a StepUpError carrying its ID.

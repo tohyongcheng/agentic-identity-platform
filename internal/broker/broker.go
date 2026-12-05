@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tohyongcheng/agentic-identity-platform/internal/approvals"
@@ -97,6 +98,62 @@ type Broker struct {
 	// and the requested audience. A stolen session credential
 	// alone cannot exchange.
 	EnforceProof bool
+
+	// Daily call quotas (v1.0, spec §7): successful exchanges per
+	// (tenant, team) and per tenant, reset at UTC midnight. These
+	// counters are in-process only — a multi-replica deployment
+	// enforces them per replica, so the effective ceiling is
+	// replicas × cap. A shared (Redis/Postgres) counter is a v1.1
+	// item; see docs/ha.md. Counters are never persisted: a restart
+	// resets the day's counts (fail-open on quota only — every
+	// other decision still fails closed).
+	quotaMu     sync.Mutex
+	quotaDay    string
+	quotaTeam   map[string]int
+	quotaTenant map[string]int
+}
+
+// quotaCounts returns today's successful-exchange counts for the
+// agent's team and tenant. teamID "" counts under the tenant key
+// only.
+func (b *Broker) quotaCounts(tenantID, teamID string) (teamCalls, tenantCalls int) {
+	b.quotaMu.Lock()
+	defer b.quotaMu.Unlock()
+	b.quotaResetLocked()
+	if teamID != "" {
+		teamCalls = b.quotaTeam[tenantID+"/"+teamID]
+	}
+	tenantCalls = b.quotaTenant[tenantID]
+	return teamCalls, tenantCalls
+}
+
+// quotaRecord counts one successful exchange for the team and tenant.
+func (b *Broker) quotaRecord(tenantID, teamID string) {
+	b.quotaMu.Lock()
+	defer b.quotaMu.Unlock()
+	b.quotaResetLocked()
+	if b.quotaTeam == nil {
+		b.quotaTeam = map[string]int{}
+	}
+	if b.quotaTenant == nil {
+		b.quotaTenant = map[string]int{}
+	}
+	if teamID != "" {
+		b.quotaTeam[tenantID+"/"+teamID]++
+	}
+	b.quotaTenant[tenantID]++
+}
+
+// quotaResetLocked clears the counters when the UTC day has rolled
+// over. Caller must hold quotaMu.
+func (b *Broker) quotaResetLocked() {
+	day := b.now().UTC().Format("2006-01-02")
+	if b.quotaDay == day {
+		return
+	}
+	b.quotaDay = day
+	b.quotaTeam = map[string]int{}
+	b.quotaTenant = map[string]int{}
 }
 
 // ReadSecret reads a named secret for a tenant via the default secret
@@ -457,6 +514,11 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 		tool = "http.fetch"
 	}
 	var approved *store.Approval
+	teamID := ""
+	if agent != nil {
+		teamID = agent.TeamID
+	}
+	teamCalls, tenantCalls := b.quotaCounts(grant.TenantID, teamID)
 	if req.ApprovalID != "" {
 		a, err := b.approvalsSvc().ValidateForResume(req.ApprovalID, approvals.ResumeCall{
 			AgentID: grant.AgentID, GrantID: grant.ID, SessionID: req.SessionID,
@@ -466,11 +528,19 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 			b.audit(grant, req, "exchange", "deny", "approval resume refused: "+err.Error())
 			return nil, err
 		}
+		// A resumed call was already approved by a human, but the
+		// daily quota still applies — an approval is not a quota
+		// exemption.
+		if name, exceeded := policy.CheckQuota(b.Policies(grant.TenantID), grant.TenantID, teamID, teamCalls, tenantCalls); exceeded {
+			b.audit(grant, req, "exchange", "deny", "daily call quota exhausted for policy "+name)
+			return nil, fmt.Errorf("%w: daily call quota exhausted for policy %s", ErrPolicyDeny, name)
+		}
 		approved = a
 	} else {
 		dec := b.pdp().Evaluate(b.Policies(grant.TenantID), policy.Request{
-			AgentID: grant.AgentID, SessionID: req.SessionID, TenantID: grant.TenantID,
+			AgentID: grant.AgentID, SessionID: req.SessionID, TenantID: grant.TenantID, TeamID: teamID,
 			GrantID: grant.ID, Tool: tool, Destination: req.Audience, CallCount: callCount,
+			CallsToday: teamCalls, TenantCallsToday: tenantCalls,
 		})
 		switch dec.Decision {
 		case policy.Allow:
@@ -537,6 +607,9 @@ func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) 
 		sess.CallCount++
 		_ = b.DB.PutSession(sess)
 	}
+	// v1.0: count the successful exchange against the team and
+	// tenant daily quotas (denied / stepped-up calls never count).
+	b.quotaRecord(grant.TenantID, teamID)
 	// Single use: an approved approval is consumed only after the
 	// resumed exchange has minted successfully, so a mint failure
 	// leaves the approval usable for a retry.

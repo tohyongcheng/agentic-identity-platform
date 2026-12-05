@@ -21,10 +21,18 @@ type Request struct {
 	AgentID     string
 	SessionID   string
 	TenantID    string
+	TeamID      string // v1.0: the agent's team; team policies apply only to their team
 	GrantID     string
 	Tool        string
 	Destination string // host, e.g. api.github.com
 	CallCount   int    // calls already made in this session
+	// CallsToday / TenantCallsToday are the daily call counts the
+	// broker measured for the agent's team / tenant (v1.0 team
+	// quotas). A policy's MaxCallsPerDay is checked against the
+	// count for its own scope: team policies against CallsToday,
+	// tenant policies against TenantCallsToday.
+	CallsToday       int
+	TenantCallsToday int
 }
 
 type Result struct {
@@ -77,6 +85,32 @@ func SecondApproverRequired(policies []*store.Policy, critical bool) bool {
 	return true
 }
 
+// CheckQuota reports whether any enabled, applicable policy's
+// daily call cap is already reached. It returns the first exceeded
+// policy's name. Team policies are checked against the team's daily
+// count, tenant policies against the tenant's daily count (v1.0).
+func CheckQuota(policies []*store.Policy, tenantID, teamID string, teamCalls, tenantCalls int) (string, bool) {
+	for _, p := range policies {
+		if !p.Enabled || p.MaxCallsPerDay <= 0 {
+			continue
+		}
+		if p.TenantID != "" && p.TenantID != tenantID {
+			continue
+		}
+		if p.TeamID != "" && p.TeamID != teamID {
+			continue
+		}
+		count := tenantCalls
+		if p.TeamID != "" {
+			count = teamCalls
+		}
+		if count >= p.MaxCallsPerDay {
+			return p.Name, true
+		}
+	}
+	return "", false
+}
+
 // Evaluate returns allow/deny/step_up for one call.
 func Evaluate(policies []*store.Policy, req Request) Result {
 	var applicable []*store.Policy
@@ -87,6 +121,12 @@ func Evaluate(policies []*store.Policy, req Request) Result {
 		if p.TenantID != "" && p.TenantID != req.TenantID {
 			continue
 		}
+		// v1.0 per-team policy: a policy scoped to a team applies
+		// only to calls from that team. Tenant policies (TeamID
+		// empty) apply to every team.
+		if p.TeamID != "" && p.TeamID != req.TeamID {
+			continue
+		}
 		if p.AgentID != "" && p.AgentID != req.AgentID {
 			continue
 		}
@@ -94,6 +134,13 @@ func Evaluate(policies []*store.Policy, req Request) Result {
 	}
 	if len(applicable) == 0 {
 		return Result{Deny, "no policy applies to this agent/tenant (fail closed)"}
+	}
+	// v1.0 team quota: checked against the count for the policy's
+	// own scope. Because evaluation is conjunctive (every applicable
+	// policy must allow), a team quota can only narrow the tenant
+	// policy, never widen it.
+	if name, exceeded := CheckQuota(applicable, req.TenantID, req.TeamID, req.CallsToday, req.TenantCallsToday); exceeded {
+		return Result{Deny, "daily call quota exhausted for policy " + name}
 	}
 	for _, p := range applicable {
 		for _, d := range p.DeniedTools {

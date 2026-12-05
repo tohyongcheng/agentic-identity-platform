@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agentic Identity Platform API
-  version: 0.5.1
+  version: 1.0.0
   description: |
     Provider-agnostic agentic identity security. Token exchange (RFC 8693-style),
     machine-secret minting, cascading revocation, multi-tenancy, policy and
@@ -21,6 +21,12 @@ paths:
   /v1/exchange:
     post:
       summary: Exchange a grant for a short-lived, audience-bound access token
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: {type: string}
+          description: "v1.0: a retry with the same key, endpoint and tenant returns the stored 200 instead of minting a second token (24h, in-memory per replica)"
       requestBody:
         required: true
         content:
@@ -66,6 +72,12 @@ paths:
   /v1/mint:
     post:
       summary: Mint a short-lived dynamic machine secret (lease, shown once)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: {type: string}
+          description: "v1.0: a retry with the same key, endpoint and tenant returns the original lease instead of minting a second live secret (24h, in-memory per replica)"
       requestBody:
         required: true
         content:
@@ -250,6 +262,37 @@ paths:
     get: {summary: Audit log (newest first, hash-chained per tenant), responses: {"200": {description: ok}}}
   /v1/audit/verify:
     get: {summary: "Verify a tenant's audit hash chain (409 verified:false when tampered)", responses: {"200": {description: "{verified:true, head, count}"}, "401": {description: unauthenticated}, "409": {description: chain broken — error names the first broken link}}}
+    get: {summary: Audit log (newest first), responses: {"200": {description: ok}}}
+  /v1/sessions:
+    get:
+      summary: "v1.0: list the tenant's sessions (cursor-paginated)"
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, default: 50, maximum: 200}}
+        - {name: cursor, in: query, schema: {type: string, description: "opaque cursor from a previous page's next_cursor"}}
+      responses: {"200": {description: "{sessions: [Session], next_cursor}"}}
+  /v1/sessions/{id}:
+    get: {summary: "v1.0: get one session (tenant-scoped; cross-tenant is 404)", responses: {"200": {description: ok}, "404": {description: not found}}}
+  /v1/revocations:
+    get:
+      summary: "v1.0: revocation log (audit events with action revoke, chronological, cursor-paginated)"
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, default: 50, maximum: 200}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses: {"200": {description: "{revocations: [AuditEvent], next_cursor}"}}
+  /v1/permission-sets:
+    get:
+      summary: "v1.0: distinct permission sets from grants, with grant counts (cursor-paginated)"
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, default: 50, maximum: 200}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses: {"200": {description: "{permission_sets: [{name, permissions, services, grant_count}], next_cursor}"}}
+  /v1/policy-tools:
+    get:
+      summary: "v1.0: tools named in policies (allowed/denied/high_impact) — a derived view, not the signed tool registry (which lives at /v1/tools)"
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, default: 50, maximum: 200}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses: {"200": {description: "{tools: [{name, status, policy_id, policy_name}], next_cursor}"}}
   /v1/secrets/rotate:
     post: {summary: "Rotate a named secret (Tenant Admin / SecOps) — response has name + version only, never a value", responses: {"200": {description: ok}, "403": {description: forbidden}}}
   /v1/secrets/revoke-all:

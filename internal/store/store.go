@@ -110,8 +110,13 @@ type Connection struct {
 }
 
 type Policy struct {
-	ID           string   `json:"id"`
-	TenantID     string   `json:"tenant_id"`
+	ID       string `json:"id"`
+	TenantID string `json:"tenant_id"`
+	// TeamID scopes a policy to one team (v1.0). Empty = tenant policy,
+	// applies to every team in the tenant. Evaluation is conjunctive
+	// across all applicable policies, so a team policy can only
+	// narrow a tenant policy, never widen it.
+	TeamID       string   `json:"team_id,omitempty"`
 	Name         string   `json:"name"`
 	AgentID      string   `json:"agent_id,omitempty"` // empty = applies to all agents in tenant
 	AllowedTools []string `json:"allowed_tools"`
@@ -134,6 +139,10 @@ type Policy struct {
 	RateLimitPerGrantPerMinute    int  `json:"rate_limit_per_grant_per_minute,omitempty"`
 	RateLimitPerDestinationPerMin int  `json:"rate_limit_per_destination_per_minute,omitempty"`
 	Enabled                       bool `json:"enabled"`
+	// MaxCallsPerDay caps calls per day for the policy's scope
+	// (v1.0): a team policy's cap counts that team's calls, a
+	// tenant policy's cap counts the whole tenant's calls. 0 = no cap.
+	MaxCallsPerDay int `json:"max_calls_per_day,omitempty"`
 }
 
 // ApprovalStatus is the lifecycle of a step-up approval (spec §7,

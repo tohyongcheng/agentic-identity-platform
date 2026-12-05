@@ -194,9 +194,35 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   tools/call) and A2A gateway (`POST /a2a`: message/send only).
   See `docs/mcp-a2a.md`.
 
-## v1.0
+## v1.0 — done 2026-12-05
 
-- SSF/CAEP real-time revocation (v0.4d, done on this branch),
-  signed audit (hash-chained/WORM).
-- Secure Enclave / TPM-backed local keys.
-- Signed releases; LTS.
+- HA fail-closed: Postgres advisory lock per tenant for audit-chain
+  appends (live-tested: two stores, 20 concurrent appends, all
+  landed); Helm PDB, liveness/readiness probes, resource limits,
+  anti-affinity, rolling update. See `docs/ha.md`. Known gap:
+  idempotency store and quota counters are per-replica; a shared
+  store/counter is v1.1. No live multi-replica K8s test yet (no
+  cluster in the dev VM).
+- In-process TLS (`AIP_TLS_CERT` / `AIP_TLS_KEY`, min TLS 1.2,
+  half-config is a startup fatal); behind-a-proxy mode remains the
+  default. See `docs/tls.md`.
+- Per-team policy (`team_id`, `max_calls_per_day`, conjunctive
+  narrowing only) and daily quotas. See `docs/api.md`.
+- Idempotency keys on exchange/mint; cursor pagination on all list
+  endpoints; new resources sessions / revocations /
+  permission-sets / tools. `aip` CLI skeleton. See `docs/api.md`.
+- Release engineering: `CHANGELOG.md`, `MAINTAINERS`,
+  `docs/release.md`; CI validates `openapi.yaml` (41 paths, fixed
+  two pre-existing YAML errors) and builds the CLI.
+- SSF/CAEP real-time revocation and signed audit (hash-chained)
+  landed earlier as v0.4d / v0.4c; Secure Enclave / TPM-backed
+  local keys are still open.
+
+## v1.1 (next)
+
+- Shared idempotency store + shared quota counter (Postgres/Redis)
+  so multi-replica ceilings are exact, not replicas × cap.
+- Live multi-replica Kubernetes test (kill one pod, verify chain).
+- SLSA provenance generator + cosign image signing.
+- `helm template` / `helm lint` in CI.
+- Provider-side token revocation on revoke; full Cedar engine option.

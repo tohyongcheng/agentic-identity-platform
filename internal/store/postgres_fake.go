@@ -266,3 +266,19 @@ func (f *FakeQuerier) QueryRow(ctx context.Context, query string, args ...any) (
 	}
 	return rows[0], nil
 }
+
+// fakeTx is the test double for Tx (v1.0). Exec delegates to the
+// fake querier (so statements are recorded and INSERTs land in the
+// tables); Commit/Rollback are no-ops — the fake has no real
+// transaction isolation, which the tests do not rely on.
+type fakeTx struct{ f *FakeQuerier }
+
+func (t *fakeTx) Exec(ctx context.Context, query string, args ...any) error {
+	return t.f.Exec(ctx, query, args...)
+}
+func (t *fakeTx) Commit() error   { return nil }
+func (t *fakeTx) Rollback() error { return nil }
+
+// BeginTx makes FakeQuerier a TxQuerier so AuditAppendErr exercises
+// the advisory-lock path in tests.
+func (f *FakeQuerier) BeginTx(ctx context.Context) (Tx, error) { return &fakeTx{f: f}, nil }

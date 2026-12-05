@@ -1,0 +1,14 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-api
+  labels: {app: agentic-identity-platform}
+spec:
+  # HA (v1.0): voluntary disruptions (node drains, upgrades) must
+  # leave at least one replica serving. With replicaCount 2 and
+  # minAvailable 1, a drain can take one pod at a time.
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels: {app: agentic-identity-platform}
+{{- end }}

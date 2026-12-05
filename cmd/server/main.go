@@ -29,6 +29,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"flag"
 	"fmt"
@@ -48,6 +49,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auditsync"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/idempotency"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/localkeychain"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/oauthproviders"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
@@ -69,11 +71,42 @@ func env(k, def string) string {
 	return def
 }
 
+// loadTLSConfig loads a TLS certificate/key pair for in-process TLS
+// (v1.0, spec §10). It returns nil, nil when neither is configured
+// (plain HTTP — the documented behind-a-proxy mode). Exactly one of
+// cert/key is a configuration error: half-configured TLS must fail
+// loudly at startup, never silently serve plain HTTP.
+func loadTLSConfig(certFile, keyFile string) (*tls.Config, error) {
+	if certFile == "" && keyFile == "" {
+		return nil, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, fmt.Errorf("TLS needs both AIP_TLS_CERT and AIP_TLS_KEY (got cert=%v key=%v)", certFile != "", keyFile != "")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load TLS cert/key: %w", err)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}, nil
+}
+
 func main() {
 	mode := flag.String("mode", env("AIP_MODE", "server"), "server | local")
 	addr := flag.String("addr", env("AIP_ADDR", ""), "listen address (default :8080 server, 127.0.0.1:8080 local)")
 	dataDir := flag.String("data-dir", env("AIP_DATA_DIR", ""), "data directory")
+	tlsCert := flag.String("tls-cert", env("AIP_TLS_CERT", ""), "TLS certificate file (v1.0 in-process TLS; needs --tls-key too)")
+	tlsKey := flag.String("tls-key", env("AIP_TLS_KEY", ""), "TLS private key file")
 	flag.Parse()
+
+	// TLS (v1.0): both files set => serve HTTPS directly; neither =>
+	// plain HTTP behind a TLS-terminating proxy; one only => fatal.
+	tlsCfg, err := loadTLSConfig(*tlsCert, *tlsKey)
+	if err != nil {
+		log.Fatalf("tls: %v", err)
+	}
 
 	if *mode != "server" && *mode != "local" {
 		log.Fatalf("invalid mode %q (server|local)", *mode)
@@ -460,6 +493,7 @@ func main() {
 		SSFSecret:       ssfSecret,
 		Registry:        toolRegistry,
 		Obs:             obs,
+		Idempotency:     idempotency.New(),
 	}
 
 	mux := http.NewServeMux()
@@ -515,9 +549,16 @@ func main() {
 	// flushes spans/metrics — a plain kill -TERM without this
 	// would drop buffered telemetry (the deferred obs.Shutdown
 	// only runs on a normal return from main).
-	httpSrv := &http.Server{Addr: *addr, Handler: obs.Middleware(mux)}
+	httpSrv := &http.Server{Addr: *addr, Handler: obs.Middleware(mux), TLSConfig: tlsCfg}
 	go func() {
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		var err error
+		if tlsCfg != nil {
+			log.Printf("tls: enabled (in-process, min TLS 1.2)")
+			err = httpSrv.ListenAndServeTLS("", "")
+		} else {
+			err = httpSrv.ListenAndServe()
+		}
+		if err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server: %v", err)
 		}
 	}()

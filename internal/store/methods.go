@@ -345,6 +345,18 @@ func (db *DB) Session(id string) (*Session, bool) {
 	return s, ok
 }
 
+func (db *DB) ListSessions(tenantID string) []*Session {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	var out []*Session
+	for _, id := range sortedIDs(db.Sessions, func(s *Session) string { return s.ID }) {
+		if tenantID == "" || db.Sessions[id].TenantID == tenantID {
+			out = append(out, db.Sessions[id])
+		}
+	}
+	return out
+}
+
 func (db *DB) PutLease(l *Lease) error {
 	if l == nil || l.ID == "" {
 		return errNil("lease")

@@ -84,6 +84,39 @@ func (a *sqlAdapter) QueryRow(ctx context.Context, query string, args ...any) (m
 	return rows[0], nil
 }
 
+// Tx is one database transaction. Exec runs inside it; Commit
+// persists, Rollback discards. Used by AuditAppendErr so a
+// multi-replica deployment can serialise audit-chain appends per
+// tenant with a Postgres advisory lock (v1.0, spec §11 / docs/ha.md).
+type Tx interface {
+	Exec(ctx context.Context, query string, args ...any) error
+	Commit() error
+	Rollback() error
+}
+
+// TxQuerier is a RowQuerier that can also open transactions.
+type TxQuerier interface {
+	RowQuerier
+	BeginTx(ctx context.Context) (Tx, error)
+}
+
+type sqlTx struct{ tx *sql.Tx }
+
+func (t *sqlTx) Exec(ctx context.Context, query string, args ...any) error {
+	_, err := t.tx.ExecContext(ctx, query, args...)
+	return err
+}
+func (t *sqlTx) Commit() error   { return t.tx.Commit() }
+func (t *sqlTx) Rollback() error { return t.tx.Rollback() }
+
+func (a *sqlAdapter) BeginTx(ctx context.Context) (Tx, error) {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &sqlTx{tx: tx}, nil
+}
+
 // OpenPostgres opens a real Postgres connection (pgx stdlib driver),
 // runs migrations and returns a PostgresStore. Callers pass the
 // DATABASE_URL (postgres://...). The driver import lives in
@@ -164,13 +197,17 @@ CREATE TABLE IF NOT EXISTS policies (
   rate_limit_per_minute INT NOT NULL DEFAULT 0, rate_limit_burst INT NOT NULL DEFAULT 0,
   rate_limit_per_grant_per_minute INT NOT NULL DEFAULT 0,
   rate_limit_per_destination_per_minute INT NOT NULL DEFAULT 0,
-  enabled BOOLEAN NOT NULL DEFAULT TRUE
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  team_id TEXT NOT NULL DEFAULT '', max_calls_per_day INT NOT NULL DEFAULT 0
 );
 ALTER TABLE policies ADD COLUMN IF NOT EXISTS single_approver_critical BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE policies ADD COLUMN IF NOT EXISTS rate_limit_per_minute INT NOT NULL DEFAULT 0;
 ALTER TABLE policies ADD COLUMN IF NOT EXISTS rate_limit_burst INT NOT NULL DEFAULT 0;
 ALTER TABLE policies ADD COLUMN IF NOT EXISTS rate_limit_per_grant_per_minute INT NOT NULL DEFAULT 0;
 ALTER TABLE policies ADD COLUMN IF NOT EXISTS rate_limit_per_destination_per_minute INT NOT NULL DEFAULT 0;
+ALTER TABLE policies ADD COLUMN IF NOT EXISTS team_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE policies ADD COLUMN IF NOT EXISTS max_calls_per_day INT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_policies_team ON policies(team_id);
 CREATE TABLE IF NOT EXISTS token_exceptions (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
   agent_id TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', grant_id TEXT NOT NULL,
@@ -677,25 +714,26 @@ func (s *PostgresStore) PutPolicy(p *Policy) error {
 		return errNil("policy")
 	}
 	return s.q.Exec(s.ctx(),
-		`INSERT INTO policies (id, tenant_id, name, agent_id, allowed_tools, allowed_hosts, denied_tools, high_impact_tools, max_calls_per_session, single_approver_critical, rate_limit_per_minute, rate_limit_burst, rate_limit_per_grant_per_minute, rate_limit_per_destination_per_minute, enabled)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, name=EXCLUDED.name, agent_id=EXCLUDED.agent_id, allowed_tools=EXCLUDED.allowed_tools, allowed_hosts=EXCLUDED.allowed_hosts, denied_tools=EXCLUDED.denied_tools, high_impact_tools=EXCLUDED.high_impact_tools, max_calls_per_session=EXCLUDED.max_calls_per_session, single_approver_critical=EXCLUDED.single_approver_critical, rate_limit_per_minute=EXCLUDED.rate_limit_per_minute, rate_limit_burst=EXCLUDED.rate_limit_burst, rate_limit_per_grant_per_minute=EXCLUDED.rate_limit_per_grant_per_minute, rate_limit_per_destination_per_minute=EXCLUDED.rate_limit_per_destination_per_minute, enabled=EXCLUDED.enabled`,
-		p.ID, p.TenantID, p.Name, p.AgentID, jsonArg(p.AllowedTools), jsonArg(p.AllowedHosts), jsonArg(p.DeniedTools), jsonArg(p.HighImpactTools), p.MaxCallsPerSession, p.SingleApproverCritical, p.RateLimitPerMinute, p.RateLimitBurst, p.RateLimitPerGrantPerMinute, p.RateLimitPerDestinationPerMin, p.Enabled)
+		`INSERT INTO policies (id, tenant_id, team_id, name, agent_id, allowed_tools, allowed_hosts, denied_tools, high_impact_tools, max_calls_per_session, max_calls_per_day, single_approver_critical, rate_limit_per_minute, rate_limit_burst, rate_limit_per_grant_per_minute, rate_limit_per_destination_per_minute, enabled)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, team_id=EXCLUDED.team_id, name=EXCLUDED.name, agent_id=EXCLUDED.agent_id, allowed_tools=EXCLUDED.allowed_tools, allowed_hosts=EXCLUDED.allowed_hosts, denied_tools=EXCLUDED.denied_tools, high_impact_tools=EXCLUDED.high_impact_tools, max_calls_per_session=EXCLUDED.max_calls_per_session, max_calls_per_day=EXCLUDED.max_calls_per_day, single_approver_critical=EXCLUDED.single_approver_critical, rate_limit_per_minute=EXCLUDED.rate_limit_per_minute, rate_limit_burst=EXCLUDED.rate_limit_burst, rate_limit_per_grant_per_minute=EXCLUDED.rate_limit_per_grant_per_minute, rate_limit_per_destination_per_minute=EXCLUDED.rate_limit_per_destination_per_minute, enabled=EXCLUDED.enabled`,
+		p.ID, p.TenantID, p.TeamID, p.Name, p.AgentID, jsonArg(p.AllowedTools), jsonArg(p.AllowedHosts), jsonArg(p.DeniedTools), jsonArg(p.HighImpactTools), p.MaxCallsPerSession, p.MaxCallsPerDay, p.SingleApproverCritical, p.RateLimitPerMinute, p.RateLimitBurst, p.RateLimitPerGrantPerMinute, p.RateLimitPerDestinationPerMin, p.Enabled)
 }
 
 func policyFromRow(row map[string]any) *Policy {
-	return &Policy{ID: strVal(row, "id"), TenantID: strVal(row, "tenant_id"), Name: strVal(row, "name"),
+	return &Policy{ID: strVal(row, "id"), TenantID: strVal(row, "tenant_id"), TeamID: strVal(row, "team_id"), Name: strVal(row, "name"),
 		AgentID: strVal(row, "agent_id"), AllowedTools: strSliceVal(row, "allowed_tools"),
 		AllowedHosts: strSliceVal(row, "allowed_hosts"), DeniedTools: strSliceVal(row, "denied_tools"),
 		HighImpactTools: strSliceVal(row, "high_impact_tools"), MaxCallsPerSession: intVal(row, "max_calls_per_session"),
 		SingleApproverCritical: boolVal(row, "single_approver_critical"),
+		MaxCallsPerDay:         intVal(row, "max_calls_per_day"),
 		RateLimitPerMinute:     intVal(row, "rate_limit_per_minute"), RateLimitBurst: intVal(row, "rate_limit_burst"),
 		RateLimitPerGrantPerMinute:    intVal(row, "rate_limit_per_grant_per_minute"),
 		RateLimitPerDestinationPerMin: intVal(row, "rate_limit_per_destination_per_minute"),
 		Enabled:                       boolVal(row, "enabled")}
 }
 
-const policyCols = `id, tenant_id, name, agent_id, allowed_tools, allowed_hosts, denied_tools, high_impact_tools, max_calls_per_session, single_approver_critical, rate_limit_per_minute, rate_limit_burst, rate_limit_per_grant_per_minute, rate_limit_per_destination_per_minute, enabled`
+const policyCols = `id, tenant_id, team_id, name, agent_id, allowed_tools, allowed_hosts, denied_tools, high_impact_tools, max_calls_per_session, max_calls_per_day, single_approver_critical, rate_limit_per_minute, rate_limit_burst, rate_limit_per_grant_per_minute, rate_limit_per_destination_per_minute, enabled`
 
 func (s *PostgresStore) Policy(id string) (*Policy, bool) {
 	row, err := s.q.QueryRow(s.ctx(), `SELECT `+policyCols+` FROM policies WHERE id=$1`, id)
@@ -857,6 +895,33 @@ func (s *PostgresStore) ListTokenExceptions(tenantID string) []*TokenException {
 	return out
 }
 
+const sessionCols = `id, agent_id, tenant_id, user_id, created_at, expires_at, revoked, call_count`
+
+func sessionFromRow(row map[string]any) *Session {
+	return &Session{ID: strVal(row, "id"), AgentID: strVal(row, "agent_id"), TenantID: strVal(row, "tenant_id"),
+		UserID: strVal(row, "user_id"), CreatedAt: timeVal(row, "created_at"), ExpiresAt: timeVal(row, "expires_at"),
+		Revoked: boolVal(row, "revoked"), CallCount: intVal(row, "call_count")}
+}
+
+// ListSessions (v1.0) lists a tenant's sessions, newest first by id order.
+func (s *PostgresStore) ListSessions(tenantID string) []*Session {
+	var rows []map[string]any
+	var err error
+	if tenantID == "" {
+		rows, err = s.q.Query(s.ctx(), `SELECT `+sessionCols+` FROM sessions ORDER BY id`)
+	} else {
+		rows, err = s.q.Query(s.ctx(), `SELECT `+sessionCols+` FROM sessions WHERE tenant_id=$1 ORDER BY id`, tenantID)
+	}
+	if err != nil {
+		return nil
+	}
+	var out []*Session
+	for _, row := range rows {
+		out = append(out, sessionFromRow(row))
+	}
+	return out
+}
+
 // --- leases (value is never persisted, matching the in-memory store) ---
 
 func (s *PostgresStore) PutLease(l *Lease) error {
@@ -904,6 +969,29 @@ func (s *PostgresStore) AuditAppendErr(e *AuditEvent) error {
 	}
 	s.auditMu.Lock()
 	defer s.auditMu.Unlock()
+	// Multi-replica safety (v1.0): when the querier supports
+	// transactions, open the tx and take the per-tenant advisory
+	// lock FIRST — before the chain head is read — so two replicas
+	// can never interleave a hash chain for the same tenant. The
+	// lock is transaction-scoped on hashtext(tenant_id) and released
+	// at COMMIT; it never blocks other tenants. A lock failure
+	// aborts before the INSERT, so a failed append never leaves a
+	// half-written chain link. (The head read below still goes
+	// through the pool, not the tx — it sees committed state, and
+	// the lock serialises it against other appends. Reading the
+	// head inside the tx is a v1.1 item.)
+	var tx Tx
+	if tq, ok := s.q.(TxQuerier); ok {
+		var err error
+		tx, err = tq.BeginTx(s.ctx())
+		if err != nil {
+			return fmt.Errorf("audit tx begin: %w", err)
+		}
+		if err := tx.Exec(s.ctx(), `SELECT pg_advisory_xact_lock(hashtext($1))`, e.TenantID); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("audit advisory lock: %w", err)
+		}
+	}
 	// Chain head: the latest inserted event for this tenant. If
 	// everything was pruned, the anchor table holds the last
 	// pruned hash (and its sequence).
@@ -924,12 +1012,25 @@ func (s *PostgresStore) AuditAppendErr(e *AuditEvent) error {
 	e.Seq = seq
 	e.PrevHash = head
 	e.Hash = ComputeAuditHash(e)
-	if err := s.q.Exec(s.ctx(),
-		`INSERT INTO audit (id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail,
-		 chain_seq, prev_hash, hash, permission_set, token_expires_at, approver, arguments, data_classification)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
-		e.ID, e.Timestamp, e.TenantID, e.Actor, e.Subject, jsonArg(e.ActChain), e.GrantID, e.Action, e.Tool, e.Destination, e.Decision, e.Detail,
-		e.Seq, e.PrevHash, e.Hash, e.PermissionSet, nullTimePtr(e.TokenExpiresAt), e.Approver, jsonArg(e.Arguments), e.DataClassification); err != nil {
+	insert := func(q interface {
+		Exec(ctx context.Context, query string, args ...any) error
+	}) error {
+		return q.Exec(s.ctx(),
+			`INSERT INTO audit (id, ts, tenant_id, actor, subject, act_chain, grant_id, action, tool, destination, decision, detail,
+			 chain_seq, prev_hash, hash, permission_set, token_expires_at, approver, arguments, data_classification)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+			e.ID, e.Timestamp, e.TenantID, e.Actor, e.Subject, jsonArg(e.ActChain), e.GrantID, e.Action, e.Tool, e.Destination, e.Decision, e.Detail,
+			e.Seq, e.PrevHash, e.Hash, e.PermissionSet, nullTimePtr(e.TokenExpiresAt), e.Approver, jsonArg(e.Arguments), e.DataClassification)
+	}
+	if tx != nil {
+		if err := insert(tx); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	} else if err := insert(s.q); err != nil {
 		return err
 	}
 	if s.exporter != nil {
