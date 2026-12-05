@@ -211,6 +211,11 @@ type Metrics struct {
 	SCIMOps        metric.Int64Counter
 	OAuthCallbacks metric.Int64Counter
 	AdapterOps     metric.Int64Counter
+	// v0.4b: rate-limit breaches, proof-token verifications and
+	// exception-token mints.
+	RateLimitBreaches  metric.Int64Counter
+	ProofVerifications metric.Int64Counter
+	ExceptionTokens    metric.Int64Counter
 }
 
 func newMetrics(m metric.Meter) (*Metrics, error) {
@@ -230,21 +235,24 @@ func newMetrics(m metric.Meter) (*Metrics, error) {
 		return h
 	}
 	mt := &Metrics{
-		HTTPRequests:   mk("aip.http.requests", "HTTP requests by method, route and status"),
-		HTTPDuration:   mh("aip.http.duration", "HTTP request duration", "ms"),
-		Exchanges:      mk("aip.broker.exchanges", "Token exchanges by result"),
-		ExchangeDur:    mh("aip.broker.exchange.duration", "Token exchange duration", "ms"),
-		Mints:          mk("aip.broker.mints", "Machine-secret leases minted by kind"),
-		Revokes:        mk("aip.broker.revokes", "Revocations by kind"),
-		GatewayCalls:   mk("aip.gateway.calls", "Gateway calls by decision"),
-		GatewayDur:     mh("aip.gateway.duration", "Gateway upstream call duration", "ms"),
-		SecretReads:    mk("aip.secrets.reads", "Broker secret reads by provider and result"),
-		AuditEvents:    mk("aip.audit.events", "Audit events appended by action"),
-		AuditSyncs:     mk("aip.audit.syncs", "Audit sync batches by result"),
-		Errors:         mk("aip.errors", "Errors by component and operation"),
-		SCIMOps:        mk("aip.scim.operations", "SCIM operations by operation and result"),
-		OAuthCallbacks: mk("aip.oauth.callbacks", "OAuth callbacks by provider and result"),
-		AdapterOps:     mk("aip.adapters.operations", "Sandbox adapter operations by adapter and operation"),
+		HTTPRequests:       mk("aip.http.requests", "HTTP requests by method, route and status"),
+		HTTPDuration:       mh("aip.http.duration", "HTTP request duration", "ms"),
+		Exchanges:          mk("aip.broker.exchanges", "Token exchanges by result"),
+		ExchangeDur:        mh("aip.broker.exchange.duration", "Token exchange duration", "ms"),
+		Mints:              mk("aip.broker.mints", "Machine-secret leases minted by kind"),
+		Revokes:            mk("aip.broker.revokes", "Revocations by kind"),
+		GatewayCalls:       mk("aip.gateway.calls", "Gateway calls by decision"),
+		GatewayDur:         mh("aip.gateway.duration", "Gateway upstream call duration", "ms"),
+		SecretReads:        mk("aip.secrets.reads", "Broker secret reads by provider and result"),
+		AuditEvents:        mk("aip.audit.events", "Audit events appended by action"),
+		AuditSyncs:         mk("aip.audit.syncs", "Audit sync batches by result"),
+		Errors:             mk("aip.errors", "Errors by component and operation"),
+		SCIMOps:            mk("aip.scim.operations", "SCIM operations by operation and result"),
+		OAuthCallbacks:     mk("aip.oauth.callbacks", "OAuth callbacks by provider and result"),
+		AdapterOps:         mk("aip.adapters.operations", "Sandbox adapter operations by adapter and operation"),
+		RateLimitBreaches:  mk("aip.rate_limit.breaches", "Rate-limit breaches by scope"),
+		ProofVerifications: mk("aip.proof.verifications", "Proof-token verifications by type and result"),
+		ExceptionTokens:    mk("aip.tokens.exceptions", "Exception-token mints by result"),
 	}
 	return mt, err
 }
@@ -343,7 +351,7 @@ func otlpMetricOpts(cfg Config) []otlpmetrichttp.Option {
 }
 
 // Version is the platform version reported as service.version.
-const Version = "0.4.0"
+const Version = "0.4.1"
 
 func newLogger() *slog.Logger {
 	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))

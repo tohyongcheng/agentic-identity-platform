@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/proof"
 )
 
 // Redact replaces any occurrence of a real token with its placeholder.
@@ -94,4 +95,34 @@ func CallCheckedContext(ctx context.Context, obs *observability.Provider, client
 		return 0, nil, fmt.Errorf("gateway: destination %q is not the granted audience %q", host, audience)
 	}
 	return CallContext(ctx, obs, client, method, urlStr, token, placeholder)
+}
+
+// CallCheckedWithProof is CallChecked with sender-constraint
+// enforcement (spec §5, §10, v0.4b): before the token is injected,
+// the DPoP proof token must verify against this exact method,
+// URL and the access token's hash. A stolen bearer token alone
+// does not replay — without a valid proof bound to this call,
+// no upstream request is made and the token is never sent.
+// When verifier is nil the proof check is skipped (dev mode);
+// production wiring always sets a verifier.
+func CallCheckedWithProof(ctx context.Context, obs *observability.Provider, client *http.Client, method, urlStr, audience, token, placeholder, proofToken string, verifier proof.ProofToken) (int, []byte, error) {
+	if verifier != nil {
+		err := verifier.Verify(proofToken, proof.Claims{
+			Method: method, URL: urlStr, Audience: audience,
+			AccessTokenHash: proof.AccessTokenHash(token),
+		})
+		obs.RecordProofVerification(ctx, verifier.Type(), boolToResult(err == nil))
+		if err != nil {
+			obs.RecordError(ctx, nil, "gateway", "proof_verify", err)
+			return 0, nil, fmt.Errorf("gateway: proof verification failed: %w", err)
+		}
+	}
+	return CallCheckedContext(ctx, obs, client, method, urlStr, audience, token, placeholder)
+}
+
+func boolToResult(ok bool) string {
+	if ok {
+		return "allow"
+	}
+	return "deny"
 }

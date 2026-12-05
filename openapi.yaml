@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agentic Identity Platform API
-  version: 0.4.0
+  version: 0.4.1
   description: |
     Provider-agnostic agentic identity security. Token exchange (RFC 8693-style),
     machine-secret minting, cascading revocation, multi-tenancy, policy and
@@ -38,6 +38,9 @@ paths:
                 tool: {type: string, example: http.fetch}
                 arguments: {type: object, description: "exact call arguments; secret-valued keys are stored as [redacted] in any approval created"}
                 approval_id: {type: string, description: "resume a step-up-approved call (v0.4a)"}
+                proof_token: {type: string, description: "DPoP proof bound to POST and the audience; required when AIP_PROOF_ENFORCE=true (v0.4b)"}
+                downstream_method: {type: string, description: "downstream call method — when set with downstream_url, Exchange returns a DPoP proof bound to it (v0.4b)"}
+                downstream_url: {type: string, description: "downstream call URL for the DPoP proof (v0.4b)"}
       responses:
         "200":
           description: Minted token (to the gateway only)
@@ -52,7 +55,10 @@ paths:
                   audience: {type: string}
                   provider: {type: string}
                   demo: {type: boolean, description: "true when the demo provider minted this token"}
-        "403": {description: "Denied: grant_revoked | grant_expired | audience_not_granted | scope_exceeds_grant | policy_denied"}
+                  dpop_proof: {type: string, description: "DPoP proof bound to the downstream call and this token's hash (v0.4b)"}
+                  proof_type: {type: string, example: DPoP}
+        "403": {description: "Denied: grant_revoked | grant_expired | audience_not_granted | scope_exceeds_grant | policy_denied | proof_token_required"}
+        "429": {description: "Rate limit exceeded (v0.4b) — Retry-After header, seconds until one token refills"}
         "202": {description: "Step-up: {step_up_required: true, approval_id, reason} — get it approved, then retry with approval_id (v0.4a)"}
   /v1/mint:
     post:
@@ -85,6 +91,64 @@ paths:
                 id: {type: string}
                 reason: {type: string}
       responses: {"200": {description: "{revoked: <count affected>}"}}
+  /v1/rate-limits:
+    get:
+      summary: Remaining rate-limit tokens per scope (Tenant Admin / SecOps; v0.4b, see docs/rate-limiting.md)
+      parameters:
+        - {name: agent_id, in: query, schema: {type: string}}
+        - {name: grant_id, in: query, schema: {type: string}}
+        - {name: destination, in: query, schema: {type: string}}
+      responses: {"200": {description: "{tenant_id, remaining: {agent?, grant?, destination?}}; -1 = unlimited"}}
+  /v1/tokens/exception:
+    post:
+      summary: Mint a documented exception token for a CLI/SDK that cannot proxy (v0.4b, see docs/proof-tokens.md)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [agent_id, grant_id, audience, scopes, justification]
+              properties:
+                agent_id: {type: string}
+                session_id: {type: string}
+                grant_id: {type: string}
+                audience: {type: string, example: api.github.com}
+                scopes: {type: array, items: {type: string}, description: "non-empty subset of the grant's permissions"}
+                justification: {type: string}
+                review_by: {type: string, description: "RFC 3339; default 30 days from now"}
+                ttl_seconds: {type: integer, description: "300–900, default 600"}
+                public_key_x: {type: string, description: "base64url Ed25519 public key — when set, the token is DPoP-bound"}
+      responses: {"200": {description: "{exception_id, token (shown once), token_type, expires_at, dpop_bound}"}, "400": {description: "over-broad/empty scopes, missing justification, or TTL outside 5–15 min"}}
+  /v1/tokens/exceptions:
+    get:
+      summary: Agent registry view of exception tokens, tenant-scoped (v0.4b)
+      parameters:
+        - {name: agent_id, in: query, schema: {type: string}}
+      responses: {"200": {description: "{exceptions: [TokenException]} — token values are never included"}}
+  /v1/tokens/exceptions/{id}/revoke:
+    post:
+      summary: Revoke one exception token (Tenant Admin / SecOps)
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses: {"200": {description: "{revoked: true}"}}
+  /v1/tokens/exceptions/{id}/verify-proof:
+    post:
+      summary: Verify a DPoP proof presented with an exception token, against the public key recorded at mint time (v0.4b)
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [proof_token, method, url]
+              properties:
+                proof_token: {type: string}
+                method: {type: string, example: GET}
+                url: {type: string, example: "https://api.github.com/repos"}
+      responses: {"200": {description: "{verified: true}"}, "403": {description: "proof verification failed"}}
   /v1/approvals:
     get:
       summary: Approval inbox — pending step-up approvals, role-scoped (v0.4a, see docs/approvals.md)

@@ -97,11 +97,13 @@ func runStoreConformance(t *testing.T, s Store) {
 		t.Fatal("connection must round-trip")
 	}
 
-	if err := s.PutPolicy(&Policy{ID: "pol", TenantID: "tnt-a", Name: "p", AllowedTools: []string{"http.fetch"}, AllowedHosts: []string{"api.github.com"}, MaxCallsPerSession: 10, Enabled: true}); err != nil {
+	if err := s.PutPolicy(&Policy{ID: "pol", TenantID: "tnt-a", Name: "p", AllowedTools: []string{"http.fetch"}, AllowedHosts: []string{"api.github.com"}, MaxCallsPerSession: 10, RateLimitPerMinute: 30, RateLimitBurst: 5, RateLimitPerGrantPerMinute: 15, RateLimitPerDestinationPerMin: 10, Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
 	if p, ok := s.Policy("pol"); !ok || len(p.AllowedTools) != 1 || p.AllowedTools[0] != "http.fetch" {
 		t.Fatal("policy JSON list must round-trip")
+	} else if p.RateLimitPerMinute != 30 || p.RateLimitBurst != 5 || p.RateLimitPerGrantPerMinute != 15 || p.RateLimitPerDestinationPerMin != 10 {
+		t.Fatalf("policy rate limits must round-trip, got %+v", p)
 	}
 
 	// Sessions: call-count mutation must persist via PutSession.
@@ -152,6 +154,34 @@ func runStoreConformance(t *testing.T, s Store) {
 	}
 	if err := s.PutApproval(nil); err == nil {
 		t.Fatal("PutApproval(nil) must error")
+	}
+
+	// Token exceptions (v0.4b): full record round-trips, revocation
+	// persists, lists are tenant-isolated, and the token VALUE is
+	// never stored — only its hash.
+	exc := &TokenException{ID: "exc-1", TenantID: "tnt-a", AgentID: "agt", SessionID: "ses",
+		GrantID: "grt", Audience: "api.github.com", Scopes: []string{"repo:read"},
+		Justification: "gh CLI cannot proxy", ReviewBy: now.Add(30 * 24 * time.Hour),
+		DPoPBound: true, PublicKeyX: "abc123", TokenHash: "sha256:deadbeef",
+		ExpiresAt: now.Add(10 * time.Minute), CreatedBy: "admin@acme.example", CreatedAt: now}
+	if err := s.PutTokenException(exc); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.TokenException("exc-1"); !ok || got.Justification != "gh CLI cannot proxy" || !got.DPoPBound || got.TokenHash != "sha256:deadbeef" {
+		t.Fatalf("token exception must round-trip, got %+v %v", got, ok)
+	}
+	exc.Revoked = true
+	if err := s.PutTokenException(exc); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.TokenException("exc-1"); !got.Revoked {
+		t.Fatal("token exception revocation must persist")
+	}
+	if got := s.ListTokenExceptions("tnt-b"); len(got) != 0 {
+		t.Fatal("ListTokenExceptions must not leak across tenants")
+	}
+	if err := s.PutTokenException(nil); err == nil {
+		t.Fatal("PutTokenException(nil) must error")
 	}
 
 	// Audit: tenant isolation, newest-first, limit.

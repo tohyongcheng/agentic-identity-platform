@@ -34,6 +34,28 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   no live API calls claimed). See
   `docs/adapters/modal-vercel-cloudflare-microsandbox.md`.
 
+## v0.4b — done (this branch)
+
+- Rate limiting (spec §10, §22): token-bucket ceilings per agent
+  (60/min), grant (30/min) and destination (20/min), resolved
+  from policy (most restrictive wins, narrow-only), enforced in
+  Exchange (agent + grant), MintLease (agent) and GatewayCall
+  (destination). Breach returns 429 + Retry-After and is audited
+  (`rate_limit` deny) and metered (`aip.rate_limit.breaches`).
+  `GET /v1/rate-limits` reports remaining tokens. See
+  `docs/rate-limiting.md`.
+- DPoP / WIMSE proof tokens (spec §5, §10): `internal/proof`
+  `ProofToken` interface with a DPoP (RFC 9449, Ed25519)
+  implementation; broker issues a proof bound to the downstream
+  method/URL/access-token hash, the gateway verifies it before
+  injecting (a stolen bearer token alone does not replay);
+  presented-proof enforcement on Exchange is opt-in
+  (`AIP_PROOF_ENFORCE=true`, `AIP_DPOP_KEY` for a stable key).
+  Exception tokens for CLIs/SDKs: 5–15 min, narrowed scopes,
+  justification, review date, DPoP-bound when a public key is
+  supplied, auto-revoked on session end. See
+  `docs/proof-tokens.md`.
+
 ## v0.4 — in progress
 
 - OpenTelemetry observability (this branch): OTEL SDK, OTLP/HTTP

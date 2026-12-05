@@ -1,6 +1,6 @@
 # Agentic Identity Platform
 
-> **v0.4.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
+> **v0.4.1.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
 
 Apache 2.0 · Go (stdlib only) · No Kubernetes required · Runs on a laptop or in BYOC.
 
@@ -58,6 +58,7 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 - **IdP integration** — generic OIDC (Entra / Okta / Google as configurable providers) with discovery, PKCE and RS256 ID-token verification; local dev login for testing. **SCIM 2.0 is implemented in v0.3** — `/scim/v2/Users` + `/scim/v2/Groups`, bearer-token auth, deprovision cascades revocation; see `docs/idp.md`.
 - **Credential broker** — refresh tokens envelope-encrypted (AES-256-GCM, per-tenant DEK, local KMS key), mint short-lived (5 min) access tokens, **never returns a refresh token**. Demo provider mints clearly-labelled `demo_at_…` tokens; real providers (GitHub/Google/Slack) are connected in v0.3 — see `docs/oauth-providers.md`.
 - **Policy + gateway** — per-call allow/deny/step-up (high-impact tools need human approval), session call budget, allow-listed hosts; egress proxy injects the token for an allowed destination only and redacts it from responses. **Step-up is a real workflow in v0.4a** — a stepped-up call returns 202 with a pending approval, a human approves/denies it in the Approvals inbox, and the original call resumes exactly once; critical actions need two distinct approvers. See `docs/approvals.md`.
+- **Rate limiting + DPoP proof tokens (v0.4b)** — token-bucket ceilings per agent (60/min), grant (30/min) and destination (20/min), configurable per policy (narrow-only), breach = 429 + Retry-After + audit + metric. DPoP (RFC 9449, Ed25519) binds tokens to method/URL/access-token hash; the gateway verifies the proof before injecting, so a stolen bearer token does not replay. Documented exception tokens for CLIs/SDKs: 5–15 min, narrowed scopes, justification, DPoP-bound when a public key is supplied, auto-revoked on session end. See `docs/rate-limiting.md` and `docs/proof-tokens.md`.
 - **Sandbox adapters** — interface `Create/Destroy/Attest/InjectPlaceholder/RouteEgress/Observe` with two adapters: `local` (dev stub, honestly labelled *not* a security boundary) and `northflank` (Northflank egress proxy as `RouteEgress`; returns a clear error when not configured — **no live Northflank integration is claimed**).
 - **UI** — single UI, two views: **Platform controls** (tenants, policies, registry, audit, revocation centre) and **User controls** (my grants, my consents, connected accounts, per-agent permissions, my activity). Same API/UI locally and against a team server.
 - **Laptop mode** — single binary `aipd`, localhost-only, OS keychain where available, encrypted local vault; see `docs/laptop.md`.
@@ -91,7 +92,7 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 | Audit sync to team server (local mode) | Implemented (watermarked, deduped, tested); signed audit (hash chain) is v1.0 |
 | Secure Enclave / TPM-backed keys | Keychain / Secret Service where available; v0.1 reports the actual backend honestly |
 | Step-up approval workflow | Implemented in v0.4a (202 → approve/deny → resume once; critical = two approvers); approver push notification is a follow-up — see `docs/approvals.md` |
-| Rate limiting / abuse controls | Not implemented in v0.1 — see `docs/enterprise-readiness.md` |
+| Rate limiting / abuse controls | Implemented in v0.4b — per-agent/grant/destination token buckets, 429 + Retry-After, breach audited + metered; see `docs/rate-limiting.md` |
 | Master-key / DEK rotation (built-in vault) | Not implemented — rotate at the secret level instead (implemented in `internal/secrets`) |
 | Docker Compose | **Not tested — Docker is not installed in this VM**; run it on a machine with Docker before relying on it |
 

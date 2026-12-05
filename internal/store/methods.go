@@ -296,6 +296,38 @@ func (db *DB) ListApprovals(tenantID string) []*Approval {
 	return out
 }
 
+func (db *DB) PutTokenException(e *TokenException) error {
+	if e == nil || e.ID == "" {
+		return errNil("token exception")
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.TokenExceptions == nil {
+		db.TokenExceptions = map[string]*TokenException{}
+	}
+	db.TokenExceptions[e.ID] = e
+	return nil
+}
+
+func (db *DB) TokenException(id string) (*TokenException, bool) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	e, ok := db.TokenExceptions[id]
+	return e, ok
+}
+
+func (db *DB) ListTokenExceptions(tenantID string) []*TokenException {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	var out []*TokenException
+	for _, id := range sortedIDs(db.TokenExceptions, func(e *TokenException) string { return e.ID }) {
+		if tenantID == "" || db.TokenExceptions[id].TenantID == tenantID {
+			out = append(out, db.TokenExceptions[id])
+		}
+	}
+	return out
+}
+
 func (db *DB) PutSession(s *Session) error {
 	if s == nil || s.ID == "" {
 		return errNil("session")
