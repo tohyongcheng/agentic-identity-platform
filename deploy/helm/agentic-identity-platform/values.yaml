@@ -3,7 +3,7 @@
 replicaCount: 2
 image:
   repository: ghcr.io/tohyongcheng/agentic-identity-platform
-  tag: "0.4.0"
+  tag: "0.5.1"
   pullPolicy: IfNotPresent
 service:
   type: ClusterIP

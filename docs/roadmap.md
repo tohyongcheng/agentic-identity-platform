@@ -67,6 +67,27 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   `DATABASE_URL`); Docker Compose tested end to end.
 - SCIM bulk + wider filters; per-grant scope narrowing.
 
+## v0.5b — done (this branch)
+
+- Tool registry with description hash (spec §9): tools are
+  registered with a SHA-256 hash of name + description + input
+  schema; every call (REST gateway, MCP `tools/call`, A2A
+  `message/send`) must present the description it acted on and is
+  refused on mismatch, on a missing description, or when revoked.
+  One execution path (`executeToolCall`) for all three protocols —
+  registry check, PDP, broker exchange, destination-bound gateway
+  call, audit. See `docs/tool-registry.md`.
+- Signed agent cards (A2A): Ed25519-signed cards, issued via
+  `POST /v1/agents/{id}/card`, served via
+  `GET /.well-known/agent-card.json?agent_id=…`, verified
+  (signature, issuer, expiry) before serving. Key from
+  `AIP_CARD_SIGNING_KEY` (base64 32-byte seed); ephemeral without
+  it. Registry is in-memory in v0.5b — tools/cards do not survive
+  a restart; Postgres persistence is a follow-up.
+- MCP gateway (`POST /mcp`: initialize, ping, tools/list,
+  tools/call) and A2A gateway (`POST /a2a`: message/send only).
+  See `docs/mcp-a2a.md`.
+
 ## v1.0
 
 - SSF/CAEP real-time revocation, signed audit (hash-chained/WORM).

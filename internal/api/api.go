@@ -19,10 +19,10 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auditsync"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
-	"github.com/tohyongcheng/agentic-identity-platform/internal/gateway"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/oauthproviders"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/registry"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/scim"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
@@ -62,6 +62,9 @@ type Server struct {
 	Attestor attest.Attestor
 	// Obs is the observability provider (nil = no-op).
 	Obs *observability.Provider
+	// Registry is the tool/agent registry (v0.5b). Nil means no
+	// tools are registered and gateway calls keep legacy behaviour.
+	Registry *registry.Registry
 }
 
 func NewID(prefix string) string {
@@ -377,8 +380,11 @@ func (s *Server) revokeTargetInTenant(kind, id, tenantID string) bool {
 	return true
 }
 
-// --- gateway proxy ---
-
+// GatewayCall is the REST gateway proxy. It decodes into a
+// toolCallRequest and runs executeToolCall — the same path MCP and
+// A2A use. Description + InputSchema are optional here for
+// unregistered tools; for a registered tool they are required and
+// hash-verified (see executeToolCall).
 func (s *Server) GatewayCall(w http.ResponseWriter, r *http.Request) {
 	if !s.gatewayAuthStrict(w, r) {
 		return
@@ -395,72 +401,22 @@ func (s *Server) GatewayCall(w http.ResponseWriter, r *http.Request) {
 		// ApprovalID resumes a call whose step-up approval was
 		// granted (v0.4a). Without it, a step-up returns 202 with
 		// the new approval's ID instead of performing the call.
-		ApprovalID string         `json:"approval_id,omitempty"`
-		Arguments  map[string]any `json:"arguments,omitempty"`
+		ApprovalID  string         `json:"approval_id,omitempty"`
+		Arguments   map[string]any `json:"arguments,omitempty"`
+		Description string         `json:"description,omitempty"`
+		InputSchema map[string]any `json:"input_schema,omitempty"`
 	}
 	if err := s.decode(r, &body); err != nil {
 		writeErr(w, 400, "bad_request", err.Error())
 		return
 	}
-	if body.Method == "" {
-		body.Method = "GET"
-	}
-	if body.Placeholder == "" {
-		body.Placeholder = "oa_cred_demo_xxx"
-	}
-	// Policy check first (fail closed), then exchange, then call.
-	// With an approval ID the PDP is skipped: the human already
-	// decided this exact call, and the broker validates the
-	// approval's binding instead.
-	grant, ok := s.DB.Grant(body.GrantID)
-	if !ok {
-		writeErr(w, 403, "grant_not_found", "grant not found")
-		return
-	}
-	exchangeReq := broker.ExchangeRequest{AgentID: body.AgentID, SessionID: body.SessionID, GrantID: body.GrantID, Audience: body.Audience, Tool: body.Tool, Arguments: body.Arguments, ApprovalID: body.ApprovalID}
-	if body.ApprovalID == "" {
-		dec := s.pdp().Evaluate(s.policiesFor(grant.TenantID), policy.Request{AgentID: body.AgentID, SessionID: body.SessionID, TenantID: grant.TenantID, GrantID: grant.ID, Tool: body.Tool, Destination: body.Audience})
-		if dec.Decision == policy.StepUp {
-			// Delegate to Exchange: it creates the pending
-			// approval and returns a StepUpError carrying its ID.
-			_, err := s.Broker.Exchange(exchangeReq)
-			var stepUp *broker.StepUpError
-			if errors.As(err, &stepUp) {
-				writeJSON(w, 202, map[string]any{
-					"step_up_required": true, "approval_id": stepUp.ApprovalID,
-					"reason": stepUp.Reason,
-				})
-				return
-			}
-			writeErr(w, 403, "policy_denied", dec.Reason)
-			return
-		}
-		if dec.Decision != policy.Allow {
-			s.DB.AuditAppend(&store.AuditEvent{ID: NewID("evt"), Timestamp: time.Now(), TenantID: grant.TenantID, Actor: body.AgentID, GrantID: grant.ID, Action: "gateway_call", Tool: body.Tool, Destination: body.Audience, Decision: "deny", Detail: dec.Reason})
-			writeErr(w, 403, "policy_denied", dec.Reason)
-			return
-		}
-	}
-	ex, err := s.Broker.Exchange(exchangeReq)
-	if err != nil {
-		var stepUp *broker.StepUpError
-		if errors.As(err, &stepUp) {
-			writeJSON(w, 202, map[string]any{
-				"step_up_required": true, "approval_id": stepUp.ApprovalID,
-				"reason": stepUp.Reason,
-			})
-			return
-		}
-		writeErr(w, 403, "exchange_denied", err.Error())
-		return
-	}
-	status, respBody, err := gateway.CallCheckedContext(r.Context(), s.Obs, http.DefaultClient, body.Method, body.URL, body.Audience, ex.AccessToken, body.Placeholder)
-	if err != nil {
-		writeErr(w, 502, "upstream_failed", err.Error())
-		return
-	}
-	s.DB.AuditAppend(&store.AuditEvent{ID: NewID("evt"), Timestamp: time.Now(), TenantID: grant.TenantID, Actor: body.AgentID, GrantID: grant.ID, Action: "gateway_call", Tool: body.Tool, Destination: body.Audience, Decision: "allow", Detail: fmt.Sprintf("upstream %d, token redacted to placeholder", status)})
-	writeJSON(w, 200, map[string]any{"status": status, "body": string(respBody), "demo": ex.Demo})
+	out, callErr := s.executeToolCall(r.Context(), toolCallRequest{
+		GrantID: body.GrantID, AgentID: body.AgentID, SessionID: body.SessionID,
+		Audience: body.Audience, Method: body.Method, URL: body.URL, Tool: body.Tool,
+		Placeholder: body.Placeholder, ApprovalID: body.ApprovalID, Arguments: body.Arguments,
+		Description: body.Description, InputSchema: body.InputSchema,
+	})
+	s.writeToolCallOutcome(w, out, callErr)
 }
 
 func (s *Server) policiesFor(tenantID string) []*store.Policy {
@@ -876,6 +832,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("/v1/gateway/call", s.GatewayCall)
 	mux.HandleFunc("/v1/attest", s.Attest)
+	s.registerRegistryRoutes(mux)
 	mux.HandleFunc("/v1/secrets/rotate", s.RotateSecret)
 	mux.HandleFunc("/v1/secrets/revoke-all", s.RevokeAllSecrets)
 

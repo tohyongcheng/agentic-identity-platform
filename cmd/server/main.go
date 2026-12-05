@@ -17,11 +17,14 @@
 // DATABASE_URL (Postgres store; empty = file store), AIP_PDP
 // (builtin|opa|cedar), AIP_OPA_URL, AIP_CEDAR_POLICIES (file),
 // AIP_ATTESTOR (local|spire), SPIRE_AGENT_SOCKET,
+// AIP_CARD_SIGNING_KEY (base64 32-byte Ed25519 seed for signed agent
+// cards; ephemeral key when unset — see docs/tool-registry.md),
 // E2B_API_KEY, DAYTONA_API_KEY, DAYTONA_OUTBOUND_PROXY_URL.
 package main
 
 import (
 	"context"
+	"encoding/base64"
 	"flag"
 	"fmt"
 	"log"
@@ -42,6 +45,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/oauthproviders"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/registry"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/scim"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
@@ -292,6 +296,20 @@ func main() {
 		log.Printf("audit sync configured: team server %s", ts)
 	}
 
+	// Tool/agent registry (v0.5b): description-hash verification +
+	// signed agent cards. The card-signing key is stable only when
+	// AIP_CARD_SIGNING_KEY (base64 32-byte seed) is set; otherwise
+	// an ephemeral key is used and cards do not survive a restart.
+	var cardSeed []byte
+	if s := os.Getenv("AIP_CARD_SIGNING_KEY"); s != "" {
+		if seed, err := base64.StdEncoding.DecodeString(s); err == nil && len(seed) == 32 {
+			cardSeed = seed
+		} else {
+			log.Printf("AIP_CARD_SIGNING_KEY is not base64 32 bytes — using an ephemeral card-signing key")
+		}
+	}
+	toolRegistry := registry.New(cardSeed)
+
 	srv := &api.Server{
 		DB: db, Vault: vlt, Broker: br, PDP: pdp, Attestor: attestor,
 		Sessions: auth.NewSessionManager(os.Getenv("AIP_SESSION_SECRET")),
@@ -316,6 +334,7 @@ func main() {
 		GatewayKey:      os.Getenv("AIP_GATEWAY_KEY"),
 		KeychainStatus:  keychainStatus,
 		Secrets:         secretRegistry,
+		Registry:        toolRegistry,
 		Obs:             obs,
 	}
 

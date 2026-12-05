@@ -13,6 +13,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/auth"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/oauthproviders"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/registry"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/scim"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
@@ -73,6 +74,7 @@ func testServer(t *testing.T) (*Server, *store.DB) {
 		DB: db, Vault: v, Broker: br,
 		Sessions:        auth.NewSessionManager("test-session-secret"),
 		Adapters:        adapters.NewRegistry(adapters.NewLocalAdapter(t.TempDir()), adapters.NewNorthflankFromEnv()),
+		Registry:        registry.New(nil),
 		OAuthProviders:  map[string]*oauthproviders.Provider{},
 		SCIM:            &scim.Service{DB: db, Token: "scim-test-token", TenantID: "tnt", Revoker: func(kind, id, reason string) (int, error) { return br.Revoke(kind, id, reason) }},
 		SyncToken:       "sync-test-token",
