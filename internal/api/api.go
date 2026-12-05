@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -278,6 +279,17 @@ func (s *Server) Exchange(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.Broker.Exchange(req)
 	if err != nil {
+		var stepUp *broker.StepUpError
+		if errors.As(err, &stepUp) {
+			// v0.4a: not a denial — a pending approval was created.
+			// The caller gets it approved, then retries with
+			// approval_id set.
+			writeJSON(w, 202, map[string]any{
+				"step_up_required": true, "approval_id": stepUp.ApprovalID,
+				"reason": stepUp.Reason,
+			})
+			return
+		}
 		writeErr(w, 403, "exchange_denied", err.Error())
 		return
 	}
@@ -380,6 +392,11 @@ func (s *Server) GatewayCall(w http.ResponseWriter, r *http.Request) {
 		URL         string `json:"url"`
 		Tool        string `json:"tool"`
 		Placeholder string `json:"placeholder"`
+		// ApprovalID resumes a call whose step-up approval was
+		// granted (v0.4a). Without it, a step-up returns 202 with
+		// the new approval's ID instead of performing the call.
+		ApprovalID string         `json:"approval_id,omitempty"`
+		Arguments  map[string]any `json:"arguments,omitempty"`
 	}
 	if err := s.decode(r, &body); err != nil {
 		writeErr(w, 400, "bad_request", err.Error())
@@ -392,19 +409,48 @@ func (s *Server) GatewayCall(w http.ResponseWriter, r *http.Request) {
 		body.Placeholder = "oa_cred_demo_xxx"
 	}
 	// Policy check first (fail closed), then exchange, then call.
+	// With an approval ID the PDP is skipped: the human already
+	// decided this exact call, and the broker validates the
+	// approval's binding instead.
 	grant, ok := s.DB.Grant(body.GrantID)
 	if !ok {
 		writeErr(w, 403, "grant_not_found", "grant not found")
 		return
 	}
-	dec := s.pdp().Evaluate(s.policiesFor(grant.TenantID), policy.Request{AgentID: body.AgentID, SessionID: body.SessionID, TenantID: grant.TenantID, GrantID: grant.ID, Tool: body.Tool, Destination: body.Audience})
-	if dec.Decision != policy.Allow {
-		s.DB.AuditAppend(&store.AuditEvent{ID: NewID("evt"), Timestamp: time.Now(), TenantID: grant.TenantID, Actor: body.AgentID, GrantID: grant.ID, Action: "gateway_call", Tool: body.Tool, Destination: body.Audience, Decision: "deny", Detail: dec.Reason})
-		writeErr(w, 403, "policy_denied", dec.Reason)
-		return
+	exchangeReq := broker.ExchangeRequest{AgentID: body.AgentID, SessionID: body.SessionID, GrantID: body.GrantID, Audience: body.Audience, Tool: body.Tool, Arguments: body.Arguments, ApprovalID: body.ApprovalID}
+	if body.ApprovalID == "" {
+		dec := s.pdp().Evaluate(s.policiesFor(grant.TenantID), policy.Request{AgentID: body.AgentID, SessionID: body.SessionID, TenantID: grant.TenantID, GrantID: grant.ID, Tool: body.Tool, Destination: body.Audience})
+		if dec.Decision == policy.StepUp {
+			// Delegate to Exchange: it creates the pending
+			// approval and returns a StepUpError carrying its ID.
+			_, err := s.Broker.Exchange(exchangeReq)
+			var stepUp *broker.StepUpError
+			if errors.As(err, &stepUp) {
+				writeJSON(w, 202, map[string]any{
+					"step_up_required": true, "approval_id": stepUp.ApprovalID,
+					"reason": stepUp.Reason,
+				})
+				return
+			}
+			writeErr(w, 403, "policy_denied", dec.Reason)
+			return
+		}
+		if dec.Decision != policy.Allow {
+			s.DB.AuditAppend(&store.AuditEvent{ID: NewID("evt"), Timestamp: time.Now(), TenantID: grant.TenantID, Actor: body.AgentID, GrantID: grant.ID, Action: "gateway_call", Tool: body.Tool, Destination: body.Audience, Decision: "deny", Detail: dec.Reason})
+			writeErr(w, 403, "policy_denied", dec.Reason)
+			return
+		}
 	}
-	ex, err := s.Broker.Exchange(broker.ExchangeRequest{AgentID: body.AgentID, SessionID: body.SessionID, GrantID: body.GrantID, Audience: body.Audience, Tool: body.Tool})
+	ex, err := s.Broker.Exchange(exchangeReq)
 	if err != nil {
+		var stepUp *broker.StepUpError
+		if errors.As(err, &stepUp) {
+			writeJSON(w, 202, map[string]any{
+				"step_up_required": true, "approval_id": stepUp.ApprovalID,
+				"reason": stepUp.Reason,
+			})
+			return
+		}
 		writeErr(w, 403, "exchange_denied", err.Error())
 		return
 	}
@@ -809,6 +855,25 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/v1/exchange", s.Exchange)
 	mux.HandleFunc("/v1/mint", s.Mint)
 	mux.HandleFunc("/v1/revoke", s.Revoke)
+	mux.HandleFunc("/v1/approvals", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			s.createApproval(w, r)
+		} else {
+			s.listApprovals(w, r)
+		}
+	})
+	mux.HandleFunc("/v1/approvals/", func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && !strings.HasSuffix(r.URL.Path, "/approve") && !strings.HasSuffix(r.URL.Path, "/deny"):
+			s.getApproval(w, r)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/approve"):
+			s.decideApproval(w, r, true)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/deny"):
+			s.decideApproval(w, r, false)
+		default:
+			writeErr(w, 405, "method_not_allowed", "use GET, POST /approve or POST /deny")
+		}
+	})
 	mux.HandleFunc("/v1/gateway/call", s.GatewayCall)
 	mux.HandleFunc("/v1/attest", s.Attest)
 	mux.HandleFunc("/v1/secrets/rotate", s.RotateSecret)

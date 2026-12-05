@@ -45,6 +45,11 @@ type Store interface {
 	Policy(id string) (*Policy, bool)
 	ListPolicies(tenantID string) []*Policy
 
+	// Step-up approvals (v0.4a, spec §7).
+	PutApproval(*Approval) error
+	Approval(id string) (*Approval, bool)
+	ListApprovals(tenantID string) []*Approval
+
 	PutSession(*Session) error
 	Session(id string) (*Session, bool)
 

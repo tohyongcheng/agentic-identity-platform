@@ -42,6 +42,20 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   structured logs, `/healthz` OTEL status, graceful shutdown so
   the batcher flushes. See `docs/observability.md`.
 
+## v0.4a — done (this branch)
+
+- Step-up approval workflow (spec §7): a PDP `step_up` no longer
+  collapses to a deny — the broker creates a pending approval and
+  the exchange/gateway call returns 202 with its ID; a human
+  approves/denies it (`POST /v1/approvals/{id}/approve|deny`),
+  and the original call resumes exactly once with `approval_id`.
+  Action classes (delete critical = two distinct approvers,
+  send/write = one), 15-minute expiry (lazy, audited), no
+  self-approval, no double voting, one denial ends it, arguments
+  stored redacted, approval inbox tab in the UI. Approvals are
+  `store.Approval` records (in-memory + Postgres). See
+  `docs/approvals.md`.
+
 
 - Live Northflank / E2B / Daytona / Modal / Vercel / Cloudflare /
   Microsandbox API calls in the adapters, with a conformance test

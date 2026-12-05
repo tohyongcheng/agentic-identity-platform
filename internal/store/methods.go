@@ -264,6 +264,38 @@ func (db *DB) ListPolicies(tenantID string) []*Policy {
 	return out
 }
 
+func (db *DB) PutApproval(a *Approval) error {
+	if a == nil || a.ID == "" {
+		return errNil("approval")
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.Approvals == nil {
+		db.Approvals = map[string]*Approval{}
+	}
+	db.Approvals[a.ID] = a
+	return nil
+}
+
+func (db *DB) Approval(id string) (*Approval, bool) {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	a, ok := db.Approvals[id]
+	return a, ok
+}
+
+func (db *DB) ListApprovals(tenantID string) []*Approval {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	var out []*Approval
+	for _, id := range sortedIDs(db.Approvals, func(a *Approval) string { return a.ID }) {
+		if tenantID == "" || db.Approvals[id].TenantID == tenantID {
+			out = append(out, db.Approvals[id])
+		}
+	}
+	return out
+}
+
 func (db *DB) PutSession(s *Session) error {
 	if s == nil || s.ID == "" {
 		return errNil("session")

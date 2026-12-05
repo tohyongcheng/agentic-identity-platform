@@ -125,6 +125,35 @@ func runStoreConformance(t *testing.T, s Store) {
 		t.Fatalf("lease value must not be persisted, got %q", l.Value)
 	}
 
+	// Approvals (v0.4a): full record round-trips, status transitions
+	// persist, and lists are tenant-isolated.
+	apr := &Approval{ID: "apr-1", TenantID: "tnt-a", TeamID: "team", AgentID: "agt", UserID: "u1",
+		GrantID: "grt", SessionID: "ses", Tool: "email.send", ActionClass: "send",
+		Destination: "api.github.com", Arguments: map[string]any{"to": "b@example.com"},
+		SessionHistory: "session ses: 0 prior calls", Reason: "high-impact",
+		Status: ApprovalPending, ApprovalsNeeded: 1,
+		RequestedAt: now, ExpiresAt: now.Add(15 * time.Minute)}
+	if err := s.PutApproval(apr); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.Approval("apr-1"); !ok || got.Status != ApprovalPending || got.Arguments["to"] != "b@example.com" {
+		t.Fatalf("approval must round-trip, got %+v %v", got, ok)
+	}
+	apr.Status = ApprovalApproved
+	apr.Decisions = []ApprovalDecision{{ApproverID: "admin", ApproverEmail: "admin@acme.example", Decision: "approved", DecidedAt: now}}
+	if err := s.PutApproval(apr); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Approval("apr-1"); got.Status != ApprovalApproved || len(got.Decisions) != 1 || got.Decisions[0].ApproverEmail != "admin@acme.example" {
+		t.Fatalf("approval status transition must persist, got %+v", got)
+	}
+	if got := s.ListApprovals("tnt-b"); len(got) != 0 {
+		t.Fatal("ListApprovals must not leak across tenants")
+	}
+	if err := s.PutApproval(nil); err == nil {
+		t.Fatal("PutApproval(nil) must error")
+	}
+
 	// Audit: tenant isolation, newest-first, limit.
 	s.AuditAppend(&AuditEvent{ID: "e1", Timestamp: now, TenantID: "tnt-a", Actor: "a", Action: "exchange", Decision: "allow"})
 	s.AuditAppend(&AuditEvent{ID: "e2", Timestamp: now, TenantID: "tnt-b", Actor: "a", Action: "exchange", Decision: "allow"})

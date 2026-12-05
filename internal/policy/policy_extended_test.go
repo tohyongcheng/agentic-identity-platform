@@ -89,3 +89,40 @@ func TestEvaluateReasonIsNonEmpty(t *testing.T) {
 		}
 	}
 }
+
+func TestActionClass(t *testing.T) {
+	cases := []struct {
+		tool     string
+		class    string
+		critical bool
+	}{
+		{"repo.delete", "delete", true},
+		{"share.create", "delete", true},
+		{"export.bulk", "delete", true},
+		{"security.settings.change", "delete", true},
+		{"email.send", "send", false},
+		{"money.spend", "send", false},
+		{"repo.merge", "send", false},
+		{"file.write", "write", false},
+		{"http.fetch", "high_impact", false},
+	}
+	for _, c := range cases {
+		class, critical := ActionClass(c.tool)
+		if class != c.class || critical != c.critical {
+			t.Fatalf("ActionClass(%q) = (%q,%v), want (%q,%v)", c.tool, class, critical, c.class, c.critical)
+		}
+	}
+}
+
+func TestSecondApproverRequired(t *testing.T) {
+	if SecondApproverRequired(nil, false) {
+		t.Fatal("non-critical actions never need a second approver")
+	}
+	if !SecondApproverRequired(nil, true) {
+		t.Fatal("critical actions need a second approver by default")
+	}
+	optOut := []*store.Policy{{ID: "p", TenantID: "tnt", SingleApproverCritical: true}}
+	if SecondApproverRequired(optOut, true) {
+		t.Fatal("a policy with SingleApproverCritical must opt out of the second approver")
+	}
+}

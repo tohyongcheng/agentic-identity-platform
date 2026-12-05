@@ -104,9 +104,65 @@ type Policy struct {
 	AllowedHosts []string `json:"allowed_hosts"`
 	DeniedTools  []string `json:"denied_tools,omitempty"`
 	// HighImpactTools require human step-up approval.
-	HighImpactTools    []string `json:"high_impact_tools,omitempty"`
-	MaxCallsPerSession int      `json:"max_calls_per_session"`
-	Enabled            bool     `json:"enabled"`
+	HighImpactTools []string `json:"high_impact_tools,omitempty"`
+	// SingleApproverCritical, when true, lets one approver approve a
+	// critical-class (delete / grant-access / security-change / bulk
+	// export) action. Default false: critical actions need two
+	// distinct approvers (spec §7, docs/approvals.md).
+	SingleApproverCritical bool `json:"single_approver_critical,omitempty"`
+	MaxCallsPerSession     int  `json:"max_calls_per_session"`
+	Enabled                bool `json:"enabled"`
+}
+
+// ApprovalStatus is the lifecycle of a step-up approval (spec §7,
+// v0.4a). pending → approved (once the required approvers have
+// approved) → consumed (the original call resumed once) — or
+// pending → denied, or pending → expired.
+type ApprovalStatus string
+
+const (
+	ApprovalPending  ApprovalStatus = "pending"
+	ApprovalApproved ApprovalStatus = "approved"
+	ApprovalDenied   ApprovalStatus = "denied"
+	ApprovalExpired  ApprovalStatus = "expired"
+	ApprovalConsumed ApprovalStatus = "consumed"
+)
+
+// ApprovalDecision is one approver's vote on an approval.
+type ApprovalDecision struct {
+	ApproverID    string    `json:"approver_id"`
+	ApproverEmail string    `json:"approver_email"`
+	Decision      string    `json:"decision"` // approved | denied
+	DecidedAt     time.Time `json:"decided_at"`
+	Reason        string    `json:"reason,omitempty"`
+}
+
+// Approval is a pending human step-up approval for one high-impact
+// call (spec §7). It binds a single call — agent, grant, session,
+// tool, destination and the exact (redacted) arguments — to the
+// approvers who may release it. An approved approval is consumed by
+// exactly one resumed exchange; it can never be reused.
+type Approval struct {
+	ID              string             `json:"id"`
+	TenantID        string             `json:"tenant_id"`
+	TeamID          string             `json:"team_id,omitempty"`
+	AgentID         string             `json:"agent_id"`
+	UserID          string             `json:"user_id"` // the user the agent acts for
+	GrantID         string             `json:"grant_id"`
+	SessionID       string             `json:"session_id"`
+	Tool            string             `json:"tool"`
+	ActionClass     string             `json:"action_class"` // delete | send | write | high_impact
+	Destination     string             `json:"destination"`
+	Arguments       map[string]any     `json:"arguments,omitempty"` // redacted for logging
+	SessionHistory  string             `json:"session_history,omitempty"`
+	Reason          string             `json:"reason,omitempty"` // why the PDP stepped up
+	Status          ApprovalStatus     `json:"status"`
+	ApprovalsNeeded int                `json:"approvals_needed"`
+	Decisions       []ApprovalDecision `json:"decisions,omitempty"`
+	RequestedAt     time.Time          `json:"requested_at"`
+	ExpiresAt       time.Time          `json:"expires_at"`
+	DecidedAt       time.Time          `json:"decided_at,omitempty"`
+	ConsumedAt      time.Time          `json:"consumed_at,omitempty"`
 }
 
 type AuditEvent struct {
@@ -147,6 +203,7 @@ type DB struct {
 	Policies    map[string]*Policy     `json:"policies"`
 	Audit       []*AuditEvent          `json:"audit"`
 	Sessions    map[string]*Session    `json:"sessions"`
+	Approvals   map[string]*Approval   `json:"approvals,omitempty"`
 	// Dynamic machine secrets: leaseID -> secret (in-memory only, never persisted).
 	Leases map[string]*Lease `json:"-"`
 }
@@ -165,7 +222,7 @@ func New(path string) *DB {
 	return &DB{path: path,
 		Tenants: map[string]*Tenant{}, Teams: map[string]*Team{}, Users: map[string]*User{},
 		Agents: map[string]*Agent{}, Grants: map[string]*Grant{}, Connections: map[string]*Connection{},
-		Policies: map[string]*Policy{}, Sessions: map[string]*Session{}, Leases: map[string]*Lease{}}
+		Policies: map[string]*Policy{}, Sessions: map[string]*Session{}, Approvals: map[string]*Approval{}, Leases: map[string]*Lease{}}
 }
 
 func (db *DB) Save() error {
@@ -224,6 +281,9 @@ func (db *DB) Load() error {
 	}
 	if tmp.Sessions != nil {
 		db.Sessions = tmp.Sessions
+	}
+	if tmp.Approvals != nil {
+		db.Approvals = tmp.Approvals
 	}
 	if tmp.Audit != nil {
 		db.Audit = tmp.Audit

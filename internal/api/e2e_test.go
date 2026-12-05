@@ -202,15 +202,47 @@ func TestE2ENegativePaths(t *testing.T) {
 	if code := ex("grt", "api.github.com"); code != 403 {
 		t.Fatalf("exchange after user revoke: want 403 got %d", code)
 	}
-	// Step-up: high-impact tool via the gateway must be denied.
-	// (Use a fresh grant/user for this so the user revoke above
-	// does not interfere.)
+	// Step-up: a high-impact tool via the gateway returns 202 with a
+	// pending approval (v0.4a) instead of a flat denial. Approving
+	// it as secops (not the grant's user) lets the original exchange
+	// resume exactly once.
 	db.Grants["grt-step"] = &store.Grant{ID: "grt-step", TenantID: "tnt", UserID: "usr-admin", AgentID: "agt", PermissionSet: "Read GitHub", Services: []string{"api.github.com"}, ExpiresAt: time.Now().Add(time.Hour)}
-	code, _ := e2ePost(t, client, base+"/v1/gateway/call", map[string]any{
+	code, body := e2ePost(t, client, base+"/v1/gateway/call", map[string]any{
 		"grant_id": "grt-step", "agent_id": "agt", "session_id": "ses",
 		"audience": "api.github.com", "method": "GET", "url": "https://api.github.com/x", "tool": "email.send"})
-	if code != 403 {
-		t.Fatalf("high-impact tool must be stepped up / denied: got %d", code)
+	if code != 202 {
+		t.Fatalf("high-impact tool must step up with 202, got %d %s", code, body)
+	}
+	var stepUp struct {
+		ApprovalID string `json:"approval_id"`
+	}
+	_ = json.Unmarshal([]byte(body), &stepUp)
+	if stepUp.ApprovalID == "" {
+		t.Fatalf("step-up response must carry an approval_id: %s", body)
+	}
+	// Resume before approval is refused.
+	if code, _ := e2ePost(t, client, base+"/v1/exchange", map[string]any{
+		"grant_id": "grt-step", "audience": "api.github.com", "tool": "email.send",
+		"session_id": "ses", "approval_id": stepUp.ApprovalID}); code != 403 {
+		t.Fatalf("exchange before approval must be 403, got %d", code)
+	}
+	// Approve as secops, then the same exchange resumes and mints.
+	if code, _ := e2ePost(t, client, base+"/auth/dev-login", map[string]any{"email": "secops@acme.example"}); code != 200 {
+		t.Fatalf("secops login: %d", code)
+	}
+	if code, body = e2ePost(t, client, base+"/v1/approvals/"+stepUp.ApprovalID+"/approve", nil); code != 200 {
+		t.Fatalf("approve: %d %s", code, body)
+	}
+	if code, body = e2ePost(t, client, base+"/v1/exchange", map[string]any{
+		"grant_id": "grt-step", "audience": "api.github.com", "tool": "email.send",
+		"session_id": "ses", "approval_id": stepUp.ApprovalID}); code != 200 {
+		t.Fatalf("resumed exchange after approval: %d %s", code, body)
+	}
+	// Single use: the same approval cannot resume a second call.
+	if code, _ := e2ePost(t, client, base+"/v1/exchange", map[string]any{
+		"grant_id": "grt-step", "audience": "api.github.com", "tool": "email.send",
+		"session_id": "ses", "approval_id": stepUp.ApprovalID}); code != 403 {
+		t.Fatalf("second resume with the same approval must be 403, got %d", code)
 	}
 	// Budget exceeded: policy with MaxCallsPerSession=1.
 	db.Policies["pol-budget"] = &store.Policy{ID: "pol-budget", TenantID: "tnt", Name: "budget", AllowedTools: []string{"http.fetch"}, AllowedHosts: []string{"127.0.0.1"}, MaxCallsPerSession: 1, Enabled: true}
