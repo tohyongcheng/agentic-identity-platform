@@ -184,6 +184,10 @@ func NewPostgresStoreWithQuerier(q RowQuerier) *PostgresStore { return &Postgres
 // without the store importing them.
 func (s *PostgresStore) Querier() RowQuerier { return s.q }
 
+// DEKStore returns the shared DEK store (v1.4) over the same
+// querier, for the vault to persist wrapped DEKs to Postgres.
+func (s *PostgresStore) DEKStore() *PostgresDEKStore { return NewPostgresDEKStore(s.q) }
+
 var _ Store = (*PostgresStore)(nil)
 
 // MigrationDDL is the v1 schema. Idempotent (IF NOT EXISTS).
@@ -295,6 +299,16 @@ CREATE TABLE IF NOT EXISTS audit_anchors (
   tenant_id TEXT PRIMARY KEY, anchor_hash TEXT NOT NULL, anchor_seq BIGINT NOT NULL DEFAULT 0,
   pruned_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Wrapped per-team DEKs (v1.4): the shared DEK store. Only wrapped
+-- DEKs live here — the raw DEK and the master key never reach this
+-- table. id is tenant|team|version ("|": Postgres TEXT cannot hold
+-- the "\x00" the in-memory vault uses as a scope separator).
+CREATE TABLE IF NOT EXISTS dek_keys (
+  id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, team_id TEXT NOT NULL DEFAULT '',
+  version INT NOT NULL, wrapped BYTEA NOT NULL, retired BOOLEAN NOT NULL DEFAULT FALSE,
+  UNIQUE (tenant_id, team_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_dek_keys_tenant ON dek_keys(tenant_id);
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS audit_retention_days INT NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, tenant_id TEXT NOT NULL,

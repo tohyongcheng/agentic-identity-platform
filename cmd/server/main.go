@@ -173,36 +173,11 @@ func main() {
 	log.Printf("observability: enabled=%v exporter=%s endpoint=%s sampler=%s",
 		obs.Enabled(), obs.Exporter(), observability.ConfigFromEnv().Endpoint, observability.ConfigFromEnv().Sampler)
 
-	// Vault key: in local mode prefer the OS keychain; in server mode use
-	// AIP_MASTER_KEY (KMS-backed in production — see docs).
-	var vlt *vault.Vault
-	var keychainStatus string
-	if *mode == "local" {
-		kc := localkeychain.New(*dataDir)
-		keychainStatus = kc.Status()
-		key, err := kc.GetOrCreateMasterKey()
-		if err != nil {
-			log.Fatalf("local keychain: %v", err)
-		}
-		// Convert to hex for vault.New.
-		hexKey := fmt.Sprintf("%x", key)
-		vlt, err = vault.New(hexKey)
-		if err != nil {
-			log.Fatal(err)
-		}
-	} else {
-		var err error
-		vlt, err = vault.New(os.Getenv("AIP_MASTER_KEY"))
-		if err != nil {
-			log.Printf("vault: %v", err) // ephemeral dev key warning; still starts
-			vlt, _ = vault.New("")
-		}
-		keychainStatus = "n/a (server mode — use KMS/HSM, see docs)"
-	}
-
 	// Store selection (v0.2): DATABASE_URL set => Postgres (server
 	// mode, durable); otherwise the in-memory + JSON file DB
 	// (default, local/laptop mode). Both implement store.Store.
+	// The store is opened before the vault so the Postgres store's
+	// shared DEK store (v1.4) can be attached to the vault below.
 	var db store.Store
 	// idemStore is the Idempotency-Key replay store. Postgres
 	// (v1.2) shares it across replicas, so a client retry replays
@@ -228,6 +203,51 @@ func main() {
 			log.Fatal(err)
 		}
 		db = fileDB
+	}
+
+	// Vault key: in local mode prefer the OS keychain; in server mode use
+	// AIP_MASTER_KEY (KMS-backed in production — see docs).
+	//
+	// Shared DEKs (v1.4): with a Postgres store, per-team DEKs are
+	// persisted wrapped under the master key, so any replica can
+	// decrypt a refresh token sealed by another replica. Without
+	// Postgres (local/file mode) DEKs stay in memory only, as in
+	// v0.4e — a restart invalidates stored ciphertexts.
+	newVault := func(hexKey string) (*vault.Vault, error) {
+		if pg, ok := db.(*store.PostgresStore); ok {
+			return vault.NewWithStore(hexKey, pg.DEKStore())
+		}
+		return vault.New(hexKey)
+	}
+	var vlt *vault.Vault
+	var keychainStatus string
+	if *mode == "local" {
+		kc := localkeychain.New(*dataDir)
+		keychainStatus = kc.Status()
+		key, err := kc.GetOrCreateMasterKey()
+		if err != nil {
+			log.Fatalf("local keychain: %v", err)
+		}
+		// Convert to hex for vault.New.
+		hexKey := fmt.Sprintf("%x", key)
+		vlt, err = newVault(hexKey)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if _, ok := db.(*store.PostgresStore); ok {
+			log.Printf("vault: shared DEK store (postgres)")
+		}
+	} else {
+		var err error
+		vlt, err = newVault(os.Getenv("AIP_MASTER_KEY"))
+		if err != nil {
+			log.Printf("vault: %v", err) // ephemeral dev key warning; still starts
+			vlt, _ = newVault("")
+		}
+		if _, ok := db.(*store.PostgresStore); ok {
+			log.Printf("vault: shared DEK store (postgres)")
+		}
+		keychainStatus = "n/a (server mode — use KMS/HSM, see docs)"
 	}
 	if err := seed(db); err != nil {
 		log.Fatalf("seed: %v", err)

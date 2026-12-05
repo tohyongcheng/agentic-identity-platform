@@ -42,7 +42,7 @@ func (f *FakeQuerier) log(dst *[]string, query string, args []any) {
 
 func (f *FakeQuerier) tableFor(query string) string {
 	q := strings.ToLower(query)
-	for _, t := range []string{"tenants", "teams", "users", "agents", "grants", "connections", "policies", "audit", "audit_anchors", "sessions", "leases", "approvals", "token_exceptions", "idempotency_keys", "daily_quotas", "quota_counts", "registry_tools", "registry_cards", "signal_replay", "signal_outbox"} {
+	for _, t := range []string{"tenants", "teams", "users", "agents", "grants", "connections", "policies", "audit", "audit_anchors", "sessions", "leases", "approvals", "token_exceptions", "idempotency_keys", "daily_quotas", "quota_counts", "registry_tools", "registry_cards", "signal_replay", "signal_outbox", "dek_keys"} {
 		if strings.Contains(q, "into "+t+" ") || strings.Contains(q, "into "+t+"(") || strings.Contains(q, "from "+t+" ") || strings.Contains(q, "from "+t+"\n") || strings.Contains(q, "update "+t+" ") || strings.Contains(q, "update "+t+"\n") {
 			return t
 		}
@@ -272,9 +272,11 @@ func (f *FakeQuerier) Exec(ctx context.Context, query string, args ...any) error
 	if id == "" {
 		return fmt.Errorf("fake querier: insert without id")
 	}
-	// ON CONFLICT (key) DO NOTHING (idempotency_keys, v1.1/v1.2):
-	// first writer wins — a second insert for the same key is a
-	// no-op instead of overwriting the first response.
+	// ON CONFLICT (key) DO NOTHING (idempotency_keys, v1.1/v1.2;
+	// dek_keys, v1.4): first writer wins — a second insert for
+	// the same key is a no-op instead of overwriting the first
+	// response. For DEKs this is what makes concurrent creation
+	// by two replicas safe in tests too.
 	if strings.Contains(strings.ToUpper(query), "ON CONFLICT") &&
 		strings.Contains(strings.ToUpper(query), "DO NOTHING") {
 		if _, exists := f.Tables[table][id]; exists {

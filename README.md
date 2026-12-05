@@ -1,10 +1,21 @@
 # Agentic Identity Platform
 
-> **v1.3.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
+> **v1.4.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
 
 Apache 2.0 · Go (stdlib only) · No Kubernetes required · Runs on a laptop or in BYOC.
 
-Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven layers, one contract per layer, pluggable sandbox runtimes.
+Based on the architecture spec in `docs/architecture.md` (v1.3, 37 pages): seven layers, one contract per layer, pluggable sandbox runtimes.
+
+## What works in v1.4 (new since v1.0)
+
+- **Shared/persisted DEK store** — per-team DEKs (wrapped under
+  the master key) are persisted in Postgres (`dek_keys` table) when
+  `DATABASE_URL` is set, so any replica can decrypt a refresh token
+  sealed by another replica. New `vault.DEKStore` interface,
+  implemented by `store.PostgresDEKStore`; the in-memory vault stays
+  the local-mode default. Master rotation re-wraps persisted DEKs;
+  shredding deletes them. A replica with the wrong master key fails
+  closed. See `docs/secrets.md` and `docs/ha.md`.
 
 ## What works in v0.3 (new since v0.2)
 
@@ -109,9 +120,10 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 | Secure Enclave / TPM-backed keys | Keychain / Secret Service where available; v0.1 reports the actual backend honestly |
 | Step-up approval workflow | Implemented in v0.4a (202 → approve/deny → resume once; critical = two approvers); approver push notification is a follow-up — see `docs/approvals.md` |
 | Rate limiting / abuse controls | Implemented in v0.4b (token bucket, per-agent/grant/destination); **shared across replicas in v1.3** (Postgres row-locked buckets by default in server mode, or Redis Lua; `AIP_RATE_LIMIT_STORE`) |
-| Master-key / DEK rotation (built-in vault) | Implemented in v0.4e (per-team DEK, master rotation, crypto-shredding) |
+| Master-key / DEK rotation (built-in vault) | Implemented in v0.4e (per-team DEK, master rotation, crypto-shredding); **shared/persisted DEKs in Postgres in v1.4** — any replica decrypts a token sealed by another; wrong-master replica fails closed |
 | Docker Compose | `docker compose config` validated; `docker compose up` cannot run in the dev VM (runc `setns` denied) — see v0.5 notes |
-| HA multi-replica | Advisory lock + Helm PDB/probes in v1.0; **shared rate limiter + shared revocation cache in v1.3**, live-tested with two brokers against one Postgres (`internal/multireplica`); **no live multi-replica K8s test yet** (no cluster in the dev VM); idempotency + quota counters + registry + SSF replay/outbox are shared in Postgres since v1.1 — see `docs/ha.md` |
+| HA multi-replica | Advisory lock + Helm PDB/probes in v1.0; **shared rate limiter + shared revocation cache in v1.3**, live-tested with two brokers against one Postgres (`internal/multireplica`); **no live multi-replica K8s test yet** (no cluster in the dev VM); idempotency + quota counters + registry + SSF replay/outbox are shared in Postgres since v1.1; shared DEK store in v1.4 (two-replica exchange live-tested) — see `docs/ha.md` |
+| Docker Compose | `docker compose config` validated; `docker compose up` cannot run in the dev VM (runc `setns` denied) — see v0.5 notes |
 | In-process TLS | Implemented in v1.0 (`AIP_TLS_CERT`/`AIP_TLS_KEY`, min TLS 1.2) — see `docs/tls.md` |
 | Idempotency / pagination / CLI | Implemented in v1.0 — see `docs/api.md` |
 | SSF/CAEP revocation | Implemented (v0.4d): signed SETs, revocation cache, latency measurement; **shared revocation cache in v1.3** (revocations table, consulted on every exchange); retry/backoff outbox + persistent jti replay store in v1.1 |

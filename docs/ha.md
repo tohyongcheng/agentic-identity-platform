@@ -1,4 +1,4 @@
-# HA / multi-replica (v1.3)
+# HA / multi-replica (v1.4)
 
 ## What "HA" means here
 
@@ -16,6 +16,7 @@ story:
 | SSF replay store + signal outbox | Postgres (`signal_replay`, `signal_outbox`); in-memory only in local mode | **Shared.** A `jti` seen by one replica is deduped by all; a down receiver is retried from the outbox by any replica. |
 | Rate-limit buckets | Postgres (`rate_limit_buckets`) or Redis, v1.3 | **Shared.** One ceiling across replicas (see below). In-process only in local mode. |
 | Revocation records | Postgres (`revocations`), v1.3 | **Shared.** A revoke on one replica denies on every other (see below). |
+| Per-team DEKs (wrapped) | Postgres `dek_keys` (v1.4) | Shared, durable. Any replica decrypts a token sealed by another; wrong-master replica fails closed. Without Postgres (local mode) DEKs are in-memory only. |
 | OTEL spans/metrics | OTEL exporter | Per replica, as usual. |
 
 ## Shared rate limiter and revocation cache (v1.3)
@@ -163,6 +164,15 @@ templates were validated only with Go's `text/template` parser.
   per-process, as before. That is the single-binary laptop mode,
   not a server deployment — run server mode against Postgres for
   shared state.
+- What *is* live-tested across two replicas (v1.4, without
+  Kubernetes): two separate vault instances sharing one Postgres
+  DEK store — replica A seals, replica B decrypts and exchanges
+  (`TestSharedDEKLiveTwoReplicas`, `TestTwoReplicaExchangeSharedDEK`),
+  and a live two-binary smoke test (replica A seeds the demo
+  connection, replica B exchanges the demo grant; a wrong-master
+  replica is refused). The remaining untested part is the
+  Kubernetes deployment itself (pod scheduling, service routing,
+  rolling update under load), not the cross-replica data path.
 
 ## Replica-loss test (in-process)
 
