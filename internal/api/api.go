@@ -20,6 +20,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/gateway"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/oauthproviders"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/scim"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
@@ -58,6 +59,8 @@ type Server struct {
 	PDP policy.PDP
 	// Attestor, when set, is used by the /v1/attest endpoint.
 	Attestor attest.Attestor
+	// Obs is the observability provider (nil = no-op).
+	Obs *observability.Provider
 }
 
 func NewID(prefix string) string {
@@ -143,7 +146,7 @@ func (s *Server) audit(u *store.User, tenantID, action, decision, detail string)
 // --- health / meta ---
 
 func (s *Server) Health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"status": "ok", "mode": s.Mode, "version": "0.3.0"})
+	writeJSON(w, 200, map[string]any{"status": "ok", "mode": s.Mode, "version": observability.Version, "observability": s.Obs.Status()})
 }
 
 func (s *Server) LocalStatus(w http.ResponseWriter, r *http.Request) {
@@ -405,7 +408,7 @@ func (s *Server) GatewayCall(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "exchange_denied", err.Error())
 		return
 	}
-	status, respBody, err := gateway.CallChecked(http.DefaultClient, body.Method, body.URL, body.Audience, ex.AccessToken, body.Placeholder)
+	status, respBody, err := gateway.CallCheckedContext(r.Context(), s.Obs, http.DefaultClient, body.Method, body.URL, body.Audience, ex.AccessToken, body.Placeholder)
 	if err != nil {
 		writeErr(w, 502, "upstream_failed", err.Error())
 		return
@@ -728,11 +731,18 @@ func (s *Server) sandboxCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "store_failed", err.Error())
 		return
 	}
+	ctx, span := s.Obs.Start(r.Context(), "api", "sandbox.create",
+		observability.Adapter(a.Name()), observability.Session(sid), observability.Tenant(u.TenantID))
 	runtimeID, err := a.Create(sid, u.TenantID, body.Image)
 	if err != nil {
+		s.Obs.RecordError(ctx, span, "api", "sandbox_create", err)
+		s.Obs.RecordAdapter(ctx, a.Name(), "create", "error")
+		span.End()
 		writeErr(w, 502, "adapter_failed", err.Error())
 		return
 	}
+	s.Obs.RecordAdapter(ctx, a.Name(), "create", "allow")
+	span.End()
 	egress, _ := a.RouteEgress(sid)
 	writeJSON(w, 201, map[string]any{"session_id": sid, "runtime_id": runtimeID, "adapter": a.Name(), "egress": egress, "profile": a.Profile()})
 }
@@ -757,10 +767,17 @@ func (s *Server) sandboxDestroy(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "unknown_adapter", adapterName)
 		return
 	}
+	ctx, span := s.Obs.Start(r.Context(), "api", "sandbox.destroy",
+		observability.Adapter(a.Name()), observability.Session(sid))
 	if err := a.Destroy(sid); err != nil {
+		s.Obs.RecordError(ctx, span, "api", "sandbox_destroy", err)
+		s.Obs.RecordAdapter(ctx, a.Name(), "destroy", "error")
+		span.End()
 		writeErr(w, 502, "adapter_failed", err.Error())
 		return
 	}
+	s.Obs.RecordAdapter(ctx, a.Name(), "destroy", "allow")
+	span.End()
 	if sess, ok := s.DB.Session(sid); ok {
 		sess.Revoked = true
 		_ = s.DB.PutSession(sess)
@@ -768,7 +785,8 @@ func (s *Server) sandboxDestroy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "session_id": sid})
 }
 
-// Routes registers all routes on mux.
+// Routes registers all routes on mux. Callers should serve the mux
+// through s.Obs.Middleware(mux) so every request is traced.
 func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/healthz", s.Health)
 	mux.HandleFunc("/v1/local/status", s.LocalStatus)

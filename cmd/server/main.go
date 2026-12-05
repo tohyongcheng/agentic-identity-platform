@@ -27,7 +27,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/tohyongcheng/agentic-identity-platform/internal/adapters"
@@ -38,6 +40,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/broker"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/localkeychain"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/oauthproviders"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/scim"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
@@ -80,6 +83,22 @@ func main() {
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		log.Fatal(err)
 	}
+
+	// Observability (OTEL): disabled by default locally (no-op);
+	// set OTEL_EXPORTER_OTLP_ENDPOINT to export traces/metrics,
+	// or AIP_OTEL_STDOUT=true to print spans to stdout.
+	// See docs/observability.md.
+	obs, err := observability.Setup(context.Background(), observability.ConfigFromEnv())
+	if err != nil {
+		log.Fatalf("observability: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = obs.Shutdown(ctx)
+	}()
+	log.Printf("observability: enabled=%v exporter=%s endpoint=%s sampler=%s",
+		obs.Enabled(), obs.Exporter(), observability.ConfigFromEnv().Endpoint, observability.ConfigFromEnv().Sampler)
 
 	// Vault key: in local mode prefer the OS keychain; in server mode use
 	// AIP_MASTER_KEY (KMS-backed in production — see docs).
@@ -165,7 +184,7 @@ func main() {
 		log.Printf("oauth provider configured: slack")
 	}
 	br := &broker.Broker{
-		DB: db, Vault: vlt,
+		DB: db, Vault: vlt, Obs: obs,
 		Providers: brokerProviders,
 		Policies: func(tenantID string) []*store.Policy {
 			return db.ListPolicies(tenantID)
@@ -257,7 +276,7 @@ func main() {
 	// tenant are set. Deprovisioning cascades through broker.Revoke.
 	var scimSvc *scim.Service
 	if tok, tenantID := os.Getenv("AIP_SCIM_TOKEN"), os.Getenv("AIP_SCIM_TENANT_ID"); tok != "" && tenantID != "" {
-		scimSvc = &scim.Service{DB: db, Token: tok, TenantID: tenantID,
+		scimSvc = &scim.Service{DB: db, Token: tok, TenantID: tenantID, Obs: obs,
 			Revoker: func(kind, id, reason string) (int, error) { return br.Revoke(kind, id, reason) }}
 		log.Printf("scim configured for tenant %s", tenantID)
 	} else if tok != "" || tenantID != "" {
@@ -267,7 +286,7 @@ func main() {
 	// Audit sync (v0.3): local mode pushes to the team server.
 	var auditSync *auditsync.Syncer
 	if ts := os.Getenv("AIP_TEAM_SERVER"); ts != "" {
-		auditSync = &auditsync.Syncer{DB: db, TeamServerURL: ts, Token: os.Getenv("AIP_TEAM_SERVER_TOKEN"),
+		auditSync = &auditsync.Syncer{DB: db, TeamServerURL: ts, Token: os.Getenv("AIP_TEAM_SERVER_TOKEN"), Obs: obs,
 			WatermarkPath: filepath.Join(*dataDir, "audit-sync.json")}
 		auditSync.LoadWatermark()
 		log.Printf("audit sync configured: team server %s", ts)
@@ -297,6 +316,7 @@ func main() {
 		GatewayKey:      os.Getenv("AIP_GATEWAY_KEY"),
 		KeychainStatus:  keychainStatus,
 		Secrets:         secretRegistry,
+		Obs:             obs,
 	}
 
 	mux := http.NewServeMux()
@@ -342,11 +362,29 @@ func main() {
 		}()
 	}
 
-	log.Printf("agentic-identity-platform v0.3.0 mode=%s addr=%s data=%s keychain=%s", *mode, *addr, *dataDir, keychainStatus)
+	log.Printf("agentic-identity-platform v%s mode=%s addr=%s data=%s keychain=%s", observability.Version, *mode, *addr, *dataDir, keychainStatus)
 	if *mode == "local" {
 		log.Printf("LOCAL MODE: bound to localhost only. Laptop is a trusted device, not a sandbox host — see docs/laptop.md")
 	}
-	log.Fatal(http.ListenAndServe(*addr, mux))
+	// Serve through the OTEL middleware: every request gets a
+	// trace span (parent of broker/gateway/SCIM spans) and metrics.
+	// Graceful shutdown on SIGINT/SIGTERM so the OTEL batcher
+	// flushes spans/metrics — a plain kill -TERM without this
+	// would drop buffered telemetry (the deferred obs.Shutdown
+	// only runs on a normal return from main).
+	httpSrv := &http.Server{Addr: *addr, Handler: obs.Middleware(mux)}
+	go func() {
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("server: %v", err)
+		}
+	}()
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+	log.Printf("shutting down")
+	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = httpSrv.Shutdown(shutCtx)
 }
 
 // seed creates the demo tenant/team/users/agent/grant/policy/connection

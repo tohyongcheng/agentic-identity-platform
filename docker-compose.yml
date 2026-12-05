@@ -26,6 +26,11 @@ services:
       AIP_OPA_URL: ${AIP_OPA_URL:-}
       # Attestor: "" (none) | local (dev) | spire — see docs/attestation.md
       AIP_ATTESTOR: ${AIP_ATTESTOR:-}
+      # Observability (OTEL, v0.4): set OTEL_EXPORTER_OTLP_ENDPOINT to
+      # export traces/metrics to the Jaeger service below.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-jaeger:4318}
+      OTEL_EXPORTER_OTLP_INSECURE: ${OTEL_EXPORTER_OTLP_INSECURE:-true}
+      OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_always_on}
       NORTHFLANK_API_URL: ${NORTHFLANK_API_URL:-}
       NORTHFLANK_EGRESS_PROXY_URL: ${NORTHFLANK_EGRESS_PROXY_URL:-}
     volumes:
@@ -46,6 +51,15 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+  # Jaeger all-in-one (OTEL, v0.4): OTLP/HTTP on 4318, UI on 16686.
+  # Traces appear at http://localhost:16686 (service
+  # agentic-identity-platform). Untested in this VM (no Docker);
+  # see docs/observability.md.
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    ports:
+      - "16686:16686"
+      - "4318:4318"
 volumes:
   aip-data:
   pg-data:

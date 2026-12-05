@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tohyongcheng/agentic-identity-platform/internal/attest"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/store"
@@ -60,25 +61,43 @@ type Broker struct {
 	// PDP is the policy decision point for per-call decisions.
 	// Nil means the built-in engine (policy.BuiltinPDP).
 	PDP policy.PDP
+	// Obs is the observability provider (nil = no-op tracing/metrics).
+	Obs *observability.Provider
 }
 
 // ReadSecret reads a named secret for a tenant via the default secret
 // provider. Broker-only. The value is returned to the caller (the
 // gateway) and must never be forwarded to an agent.
 func (b *Broker) ReadSecret(tenantID, name string) (string, error) {
+	ctx, span := b.obs().Start(context.Background(), "broker", "broker.read_secret",
+		observability.Tenant(tenantID), observability.ProviderName("secret"))
+	defer span.End()
 	if b.Secrets == nil {
-		return "", fmt.Errorf("%w: no secret provider registry configured", secrets.ErrNotConfigured)
+		err := fmt.Errorf("%w: no secret provider registry configured", secrets.ErrNotConfigured)
+		b.obs().RecordError(ctx, span, "broker", "read_secret", err)
+		b.obs().RecordSecretRead(ctx, "none", "error")
+		return "", err
 	}
 	p, err := b.Secrets.Default()
 	if err != nil {
+		b.obs().RecordError(ctx, span, "broker", "read_secret", err)
+		b.obs().RecordSecretRead(ctx, "none", "error")
 		return "", err
 	}
+	span.SetAttributes(observability.ProviderName(p.Name()))
 	s, err := p.Get(tenantID, name)
 	if err != nil {
+		b.obs().RecordError(ctx, span, "broker", "read_secret", err)
+		b.obs().RecordSecretRead(ctx, p.Name(), "error")
 		return "", err
 	}
+	// The secret name is not recorded: names can be sensitive.
+	// Only the provider and the fact of a successful read are.
+	b.obs().RecordSecretRead(ctx, p.Name(), "allow")
 	return s.Value, nil
 }
+
+func (b *Broker) obs() *observability.Provider { return b.Obs }
 
 func (b *Broker) pdp() policy.PDP {
 	if b.PDP != nil {
@@ -127,12 +146,27 @@ var (
 // Exchange validates grant + policy, then mints a short-lived,
 // audience-bound token to the gateway only (never to the agent directly
 // in production use — the gateway is the caller here).
-func (b *Broker) Exchange(req ExchangeRequest) (*ExchangeResult, error) {
+func (b *Broker) Exchange(req ExchangeRequest) (res *ExchangeResult, err error) {
+	start := time.Now()
+	ctx, span := b.obs().Start(context.Background(), "broker", "broker.exchange",
+		observability.Agent(req.AgentID), observability.Session(req.SessionID),
+		observability.Grant(req.GrantID), observability.Audience(req.Audience),
+		observability.Tool(req.Tool))
+	defer func() {
+		result := "allow"
+		if err != nil {
+			result = "deny"
+			b.obs().RecordError(ctx, span, "broker", "exchange", err)
+		}
+		b.obs().RecordExchange(ctx, result, time.Since(start))
+		span.End()
+	}()
 	now := b.now()
 	grant, ok := b.DB.Grant(req.GrantID)
 	if !ok {
 		return nil, ErrGrantNotFound
 	}
+	span.SetAttributes(observability.Tenant(grant.TenantID))
 	if grant.Revoked {
 		b.audit(grant, req, "exchange", "deny", "grant_revoked")
 		return nil, ErrGrantRevoked
@@ -293,12 +327,22 @@ func (b *Broker) exchangeProvider(req ExchangeRequest, grant *store.Grant) (*sto
 
 // MintLease creates a short-lived dynamic machine secret. The value is
 // returned once, at mint time, and is never persisted to disk.
-func (b *Broker) MintLease(tenantID, agentID, kind string, ttl time.Duration) (*store.Lease, error) {
+func (b *Broker) MintLease(tenantID, agentID, kind string, ttl time.Duration) (l *store.Lease, err error) {
+	ctx, span := b.obs().Start(context.Background(), "broker", "broker.mint_lease",
+		observability.Tenant(tenantID), observability.Agent(agentID))
+	defer func() {
+		if err != nil {
+			b.obs().RecordError(ctx, span, "broker", "mint_lease", err)
+		} else {
+			b.obs().RecordMint(ctx, kind)
+		}
+		span.End()
+	}()
 	raw := make([]byte, 24)
 	if _, err := rand.Read(raw); err != nil {
 		return nil, err
 	}
-	l := &store.Lease{
+	l = &store.Lease{
 		ID:       fmt.Sprintf("lease_%s", hex.EncodeToString(raw[:8])),
 		TenantID: tenantID, AgentID: agentID, Kind: kind,
 		Value:     kind + "_" + hex.EncodeToString(raw),
@@ -324,9 +368,19 @@ func (b *Broker) audit(g *store.Grant, req ExchangeRequest, action, decision, de
 }
 
 // Revoke cascades: grant | session | agent | user.
-func (b *Broker) Revoke(kind, id, reason string) (int, error) {
+func (b *Broker) Revoke(kind, id, reason string) (n int, err error) {
+	ctx, span := b.obs().Start(context.Background(), "broker", "broker.revoke",
+		observability.Attr("aip.revoke_kind", kind), observability.Attr("aip.revoke_id", id))
+	defer func() {
+		if err != nil {
+			b.obs().RecordError(ctx, span, "broker", "revoke", err)
+		} else {
+			b.obs().RecordRevoke(ctx, kind, n)
+		}
+		span.End()
+	}()
 	now := b.now()
-	n := 0
+	n = 0
 	switch strings.ToLower(kind) {
 	case "grant":
 		if g, ok := b.DB.Grant(id); ok && !g.Revoked {
