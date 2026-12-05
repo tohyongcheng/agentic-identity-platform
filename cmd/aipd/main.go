@@ -24,7 +24,7 @@ func main() {
 	}
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:8080", "listen address (localhost only in local mode)")
-	dataDir := fs.String("data-dir", "", "data directory (default ~/.aip/data)")
+	dataDir := fs.String("data-dir", os.Getenv("AIP_DATA_DIR"), "data directory (default ~/.aip/data, or $AIP_DATA_DIR)")
 	_ = fs.Parse(os.Args[2:])
 	home, _ := os.UserHomeDir()
 	if *dataDir == "" {
