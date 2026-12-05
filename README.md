@@ -1,6 +1,6 @@
 # Agentic Identity Platform
 
-> **v0.5.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
+> **v0.5.1.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
 
 Apache 2.0 · Go (stdlib only) · No Kubernetes required · Runs on a laptop or in BYOC.
 
@@ -106,6 +106,9 @@ Based on the architecture spec in `docs/architecture.md` (v1.2, 35 pages): seven
 | Master-key / DEK rotation (built-in vault) | Implemented in v0.4e — per-team DEK rotation, master-key rotation re-wrapping all DEKs, crypto-shredding; no restart — see `docs/secrets.md` |
 | Sub-agent chain verification | Implemented in v0.4e — broker verifies `act_chain`, mints with the intersection of every hop's live grants, per-tenant depth (default 3, max 10) — see `docs/chain.md` |
 | Docker Compose | **Tested in v0.5** — see `docs/deployment.md` for the result and the host-network workaround this VM needed |
+| Tool registry + description hash | Implemented in v0.5b (SHA-256 of name + description + input schema, verified before every call on REST/MCP/A2A; tampered or missing description refused); registry is in-memory, Postgres persistence is a follow-up — see `docs/tool-registry.md` |
+| Signed agent cards (A2A) | Implemented in v0.5b (Ed25519, `AIP_CARD_SIGNING_KEY` for a stable key, ephemeral otherwise); cross-platform trust + revocation list are follow-ups |
+| MCP / A2A gateway | Implemented in v0.5b (`POST /mcp`: initialize/ping/tools/list/tools/call; `POST /a2a`: message/send) — both route through the same PDP → broker → gateway path as REST, no bypass — see `docs/mcp-a2a.md` |
 
 ## Enterprise readiness
 

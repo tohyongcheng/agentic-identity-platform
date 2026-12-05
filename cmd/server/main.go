@@ -22,6 +22,8 @@
 // (builtin|opa|cedar), AIP_OPA_URL, AIP_CEDAR_POLICIES (file),
 // AIP_ATTESTOR (local|spire), SPIRE_AGENT_SOCKET,
 // AIP_SSF_SECRET, AIP_SSF_RECEIVERS (comma-separated URLs),
+// AIP_CARD_SIGNING_KEY (base64 32-byte Ed25519 seed for signed agent
+// cards; ephemeral key when unset — see docs/tool-registry.md),
 // E2B_API_KEY, DAYTONA_API_KEY, DAYTONA_OUTBOUND_PROXY_URL.
 package main
 
@@ -51,6 +53,7 @@ import (
 	"github.com/tohyongcheng/agentic-identity-platform/internal/observability"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/policy"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/proof"
+	"github.com/tohyongcheng/agentic-identity-platform/internal/registry"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/scim"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/secrets"
 	"github.com/tohyongcheng/agentic-identity-platform/internal/signals"
@@ -413,6 +416,19 @@ func main() {
 	if siemExporter != nil {
 		db.SetAuditExporter(siemExporter)
 	}
+	// Tool/agent registry (v0.5b): description-hash verification +
+	// signed agent cards. The card-signing key is stable only when
+	// AIP_CARD_SIGNING_KEY (base64 32-byte seed) is set; otherwise
+	// an ephemeral key is used and cards do not survive a restart.
+	var cardSeed []byte
+	if s := os.Getenv("AIP_CARD_SIGNING_KEY"); s != "" {
+		if seed, err := base64.StdEncoding.DecodeString(s); err == nil && len(seed) == 32 {
+			cardSeed = seed
+		} else {
+			log.Printf("AIP_CARD_SIGNING_KEY is not base64 32 bytes — using an ephemeral card-signing key")
+		}
+	}
+	toolRegistry := registry.New(cardSeed)
 
 	srv := &api.Server{
 		DB: db, Vault: vlt, Broker: br, PDP: pdp, Attestor: attestor,
@@ -442,6 +458,7 @@ func main() {
 		Secrets:         secretRegistry,
 		Signals:         sigHub,
 		SSFSecret:       ssfSecret,
+		Registry:        toolRegistry,
 		Obs:             obs,
 	}
 

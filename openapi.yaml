@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agentic Identity Platform API
-  version: 0.5.0
+  version: 0.5.1
   description: |
     Provider-agnostic agentic identity security. Token exchange (RFC 8693-style),
     machine-secret minting, cascading revocation, multi-tenancy, policy and
@@ -303,3 +303,19 @@ paths:
     post: {summary: "Audit sync now — push queued local events to the team server (Admin/SecOps)", responses: {"200": {description: "{accepted, pending}"}, "503": {description: no team server configured}}}
   /v1/audit/sync/status:
     get: {summary: "Audit sync status — configured, pending count, last error", responses: {"200": {description: ok}}}
+  /v1/tools:
+    get: {summary: "Tool registry — list the tenant's tools with description hashes (v0.5b)", responses: {"200": {description: "{tools: [Tool]}"}}}
+    post: {summary: "Tool registry — register a tool; the platform computes its description hash (Admin/SecOps/TeamAdmin)", responses: {"201": {description: Tool with description_hash}, "409": {description: duplicate tool name}}}
+  /v1/tools/{id}:
+    get: {summary: "Tool registry — get one tool", responses: {"200": {description: Tool}, "404": {description: not found}}}
+  /v1/tools/{id}/revoke:
+    post: {summary: "Tool registry — revoke a tool; revoked tools can never be called again", responses: {"200": {description: ok}, "404": {description: not found}}}
+  /v1/agents/{id}/card:
+    get: {summary: "Signed agent card — get the agent's Ed25519-signed A2A card (verified before serving)", responses: {"200": {description: SignedCard}, "404": {description: no card}, "410": {description: card invalid}}}
+    post: {summary: "Signed agent card — issue a signed A2A card for an agent (Admin/SecOps/AgentOwner)", responses: {"201": {description: SignedCard}, "404": {description: agent not found}}}
+  /.well-known/agent-card.json:
+    get: {summary: "A2A discovery — public signed agent card for ?agent_id=…", responses: {"200": {description: SignedCard}, "404": {description: no card}, "410": {description: card invalid}}}
+  /mcp:
+    post: {summary: "MCP gateway — JSON-RPC 2.0 (initialize, ping, tools/list, tools/call); every call goes through registry hash verification, PDP, broker exchange and the destination-bound gateway", responses: {"200": {description: JSON-RPC response}, "401": {description: unauthenticated}}}
+  /a2a:
+    post: {summary: "A2A gateway — JSON-RPC 2.0 message/send; same policy path as MCP and REST", responses: {"200": {description: JSON-RPC response}, "401": {description: unauthenticated}}}
