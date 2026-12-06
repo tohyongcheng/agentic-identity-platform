@@ -99,9 +99,22 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ghcr.io/tohyongcheng/agentic-identity-platform:${{ github.ref_name }},ghcr.io/tohyongcheng/agentic-identity-platform:latest
+      # cosign is pinned to v2.4.1: the unpinned installer pulled
+      # cosign v3, whose `sign` step failed in 3s in release run #1
+      # (2026-12-06) after a successful push, leaving the v1.4.0
+      # image published but unsigned and the release job skipped.
+      # The digest is echoed first so a future failure shows
+      # whether signing got a digest at all.
       - uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: v2.4.1
       - name: Sign image (keyless, Sigstore)
-        run: cosign sign --yes ghcr.io/tohyongcheng/agentic-identity-platform@${{ steps.build-push.outputs.digest }}
+        env:
+          COSIGN_YES: "1"
+        run: |
+          echo "signing digest: ${{ steps.build-push.outputs.digest }}"
+          test -n "${{ steps.build-push.outputs.digest }}"
+          cosign sign --yes ghcr.io/tohyongcheng/agentic-identity-platform@${{ steps.build-push.outputs.digest }}
   release:
     needs: [build, provenance, image]
     runs-on: ubuntu-latest
