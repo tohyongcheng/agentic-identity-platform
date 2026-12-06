@@ -1,4 +1,4 @@
-# HA / multi-replica (v1.4)
+# HA / multi-replica (v1.5)
 
 ## What "HA" means here
 
@@ -148,16 +148,66 @@ templates were validated only with Go's `text/template` parser.
   `/healthz`. A voluntary disruption (node drain, upgrade) takes one
   pod at a time and never leaves zero replicas serving.
 
+## Replica-kill live test (v1.5)
+
+`internal/multireplica.TestReplicaKillTwoBinaries` is the closest
+live proof of the Helm deployment this VM can run: two REAL server
+binaries share one Postgres (fresh `aip_test_v15`), exactly as two
+Helm replicas would. It proves, over HTTP with the demo grant:
+exchange works on replica A; A is SIGKILLed; exchange still works
+on replica B; `/v1/audit/verify?tenant_id=tnt_demo` still reports
+`verified:true` on B; a grant revoked on B is denied by A after A
+restarts. Needs `DATABASE_URL` (live Postgres) and the Go toolchain
+to build the binary; skips honestly without them.
+
+## Kubernetes: what is blocked, what exists instead (v1.5)
+
+**A live Kubernetes test cannot run in this VM.** No container
+can start here — verified 2026-12-06:
+`docker run --rm hello-world` (and `--privileged`,
+`--security-opt seccomp=unconfined`) all fail at OCI runtime
+create with `runc create failed: unable to start container
+process: error spawning mount remapping thread: mount source
+thread: join container mntns: setns: operation not permitted`.
+kind creates its nodes as Docker containers and k3s runs the same
+OCI runtime, so both hit the same wall. This is a property of the
+VM, not of the chart: user namespaces work (`unshare -rm` succeeds)
+and the Docker daemon itself is up.
+
+What exists instead, all verified in this VM:
+- The replica-kill test above (two real binaries, one Postgres).
+- `helm lint` + `helm template` pass (Helm 3.18.6): defaults,
+  ingress, and in-process TLS render; the Deployment renders
+  `replicas: 2`, PDB, probes, and anti-affinity.
+- `scripts/k8s/install-kind.sh`: installs kind/kubectl/helm,
+  builds and loads the server image, installs Postgres and the
+  chart with 2 replicas, waits for both ready, and prints the
+  four live checks (healthz 1.5.0, exchange across a pod kill,
+  audit verify, revoke-then-restart). Run it on a machine with
+  working Docker; it refuses to proceed if `docker run
+  hello-world` fails.
+- **Chart fix found while writing the script (v1.5):** the chart
+  never wired `DATABASE_URL` — `postgres.enabled: true` in
+  values.yaml was dangling, and the Deployment had no Postgres
+  env at all, so two Helm replicas would each have run the
+  in-memory/file store and the shared-state guarantees would not
+  have held. The chart now has `database.url` (dev/kind only) and
+  `database.existingSecret` (production: a Secret holding a
+  `DATABASE_URL` key); the Deployment renders `DATABASE_URL`
+  from one of them, and the stale comment claiming per-replica
+  idempotency/quota counters is corrected.
+
 ## What is NOT yet HA-tested
 
 - **No live multi-replica Kubernetes test exists.** The advisory-lock test,
-  the quota-reserve test, the idempotency cross-replica test and
-  the v1.3 multi-replica tests prove serialisation and shared state
-  against one Postgres from two clients in this VM; a real
-  two-replica Kubernetes deployment has not been run here (no
-  cluster in this VM). The first real HA deploy is the live test —
-  run it with `replicaCount: 2`, kill one pod, and watch `/healthz`
-  and the audit chain verify endpoint.
+  the quota-reserve test, the idempotency cross-replica test, the
+  v1.3 multi-replica tests, and the v1.5 replica-kill test prove
+  serialisation and shared state against one Postgres from two
+  clients/binaries in this VM; a real two-replica Kubernetes
+  deployment has not been run here (no container can start in
+  this VM — see above). The first real HA deploy is the live
+  test: run `scripts/k8s/install-kind.sh`, kill one pod, and watch
+  `/healthz` and the audit chain verify endpoint.
 - The in-memory backends remain the local-mode behaviour: with no
   `DATABASE_URL` the idempotency store, quota counters, registry,
   SSF replay/outbox, rate limiter and revocation cache are

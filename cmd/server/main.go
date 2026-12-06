@@ -20,7 +20,7 @@
 // AIP_SIEM_FILE, AIP_SIEM_WEBHOOK_URL, AIP_SIEM_WEBHOOK_TOKEN,
 // NORTHFLANK_API_URL, NORTHFLANK_EGRESS_PROXY_URL, NORTHFLANK_API_TOKEN,
 // DATABASE_URL (Postgres store; empty = file store), AIP_PDP
-// (builtin|opa|cedar), AIP_OPA_URL, AIP_CEDAR_POLICIES (file),
+// (builtin|opa|cedar|cedar-full), AIP_OPA_URL, AIP_CEDAR_POLICIES (file),
 // AIP_ATTESTOR (local|spire), SPIRE_AGENT_SOCKET,
 // AIP_SSF_SECRET, AIP_SSF_RECEIVERS (comma-separated URLs),
 // AIP_CARD_SIGNING_KEY (base64 32-byte Ed25519 seed for signed agent
@@ -351,9 +351,11 @@ func main() {
 		}
 	}
 
-	// PDP selection (v0.2): builtin (default), opa, or cedar.
-	// A misconfigured PDP is fatal — fail closed, never silently
-	// fall back to a different engine.
+	// PDP selection (v0.2, cedar-full in v1.5): builtin (default),
+	// opa, cedar (JSON subset), or cedar-full (real Cedar language
+	// policies via cedar-go, AIP_CEDAR_POLICIES points at a .cedar
+	// file). A misconfigured PDP is fatal — fail closed, never
+	// silently fall back to a different engine.
 	var pdp policy.PDP
 	{
 		var cedarPolicies []byte

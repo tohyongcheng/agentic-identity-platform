@@ -5,6 +5,39 @@ Keep-a-Changelog style. Dates are in Asia/Singapore.
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-12-06
+
+### Added
+- Full Cedar engine option (`AIP_PDP=cedar-full`): real Cedar
+  language policies via cedar-policy/cedar-go v1.8.0 (Apache-2.0),
+  with permit/forbid, `when` conditions on entity attributes and
+  context, and forbid-wins. Stored-policy applicability, quotas,
+  and denied-tools still apply first; a Cedar Allow for a
+  high-impact tool still steps up. Example document in
+  `examples/cedar/policies.cedar`. See `docs/pdp.md`.
+- Replica-kill live test (`TestReplicaKillTwoBinaries`): two real
+  server binaries against one Postgres — SIGKILL one replica, the
+  survivor keeps serving, the audit chain verifies, and a
+  revocation on the survivor is honoured after restart.
+- Helm chart now wires `DATABASE_URL` (`database.url` for
+  dev/kind, `database.existingSecret` for production).
+- `scripts/k8s/install-kind.sh`: kind cluster + Postgres + chart
+  with 2 replicas, with the four live checks.
+
+### Fixed
+- Helm chart never set `DATABASE_URL` (dangling
+  `postgres.enabled: true` in values); two replicas would each
+  have run the in-memory/file store. Removed the dangling value,
+  added `database.url` / `database.existingSecret`, and corrected
+  the stale Deployment comment claiming per-replica idempotency
+  and quota counters.
+
+### Known limitations
+- Live Kubernetes test still blocked in this VM: no container can
+  start (runc `setns: operation not permitted`, even
+  `--privileged`); kind/k3s hit the same wall. The kind script is
+  runnable on a machine with working Docker. See `docs/ha.md`.
+
 ## [1.1.0] — 2026-12-05
 
 ### Added

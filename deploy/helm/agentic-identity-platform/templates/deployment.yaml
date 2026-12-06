@@ -4,12 +4,14 @@ metadata:
   name: {{ .Release.Name }}-api
   labels: {app: agentic-identity-platform}
 spec:
-  # HA (v1.0): 2 replicas by default. The platform is stateless except
-  # for the in-memory idempotency store and per-replica quota counters
-  # (see docs/ha.md) — both are documented per-replica limits, and all
-  # durable state lives in Postgres. A single replica failing is
+  # HA (v1.0, shared state in v1.1–v1.4): 2 replicas by default.
+  # All durable state lives in the shared Postgres (DATABASE_URL
+  # below): audit chain, idempotency, quotas, rate limits,
+  # revocations, registry, and DEKs. A single replica failing is
   # survivable; the PDB below keeps at least one replica up during
-  # voluntary disruptions.
+  # voluntary disruptions. Without DATABASE_URL the pods fall back
+  # to the in-memory/file store — single-replica only, data lost on
+  # restart, and shared-state guarantees do not hold.
   replicas: {{ .Values.replicaCount }}
   strategy:
     type: RollingUpdate
@@ -31,6 +33,19 @@ spec:
           env:
             - name: AIP_MODE
               value: {{ .Values.mode | quote }}
+            # Shared Postgres (v1.5): required for multi-replica HA.
+            # database.url is a plain value for dev/kind only — in
+            # production use database.existingSecret, a Secret holding
+            # a DATABASE_URL key. Empty url + no secret = in-memory /
+            # file store (single-replica only).
+            {{- if .Values.database.existingSecret }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.database.existingSecret | quote }}, key: DATABASE_URL}
+            {{- else if .Values.database.url }}
+            - name: DATABASE_URL
+              value: {{ .Values.database.url | quote }}
+            {{- end }}
             - name: AIP_DEV_LOGIN
               value: {{ .Values.env.AIP_DEV_LOGIN | quote }}
             # AIP_MASTER_KEY must be supplied from a KMS-backed Secret:
