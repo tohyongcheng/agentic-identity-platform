@@ -44,6 +44,13 @@ curl -s https://<service>.up.railway.app/healthz
 # {"mode":"server","status":"ok","version":"1.5.0", ...}
 ```
 
+## Deploying this docs site on Railway too
+
+This docs site can run as a second service in the same Railway project
+(`agentic-identity-docs`, root directory `docs-site`, serving the built
+`dist/`). It needs no env vars. Full steps:
+[Deploying the docs site on Railway](https://github.com/tohyongcheng/agentic-identity-platform/blob/main/docs/deployment-docs-railway.md).
+
 ## Free-plan facts
 
 Checked Dec 2026 — verify on [railway.com/pricing](https://railway.com/pricing) before relying on them; they change. Free plan: $0/month, $1 usage credit every month, no card required, does not expire. Limits: 1 project, 3 services, 1 replica, 1 vCPU / 0.5 GB RAM per service, 0.5 GB volume storage, no custom domain. Free services sleep after 5–10 minutes idle; the next request wakes them. If the $1 runs out, services stop until the next billing cycle — a quiet demo fits; a busy one will not.

@@ -22,6 +22,7 @@ what you are trying to do.
 | [Deployment](deployment.md) | Laptop, Docker Compose, server/BYOC, Helm. |
 | [Deploying with Docker Compose](deployment-compose.md) | Self-serve Compose guide: published image, Postgres + Jaeger, optional Redis, production checklist. |
 | [Deploying on Railway](deployment-railway.md) | Public demo on Railway's free plan (demo only). |
+| [Deploying the docs site on Railway](deployment-docs-railway.md) | Docs site as a second service in the same Railway project (`agentic-identity-docs`). |
 | [Laptop / local mode](laptop.md) | Single binary on a developer laptop; threat model and key storage. |
 | [Postgres](postgres.md) | Postgres store, migrations, live conformance. |
 | [TLS](tls.md) | In-process TLS. |

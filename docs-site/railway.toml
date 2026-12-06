@@ -1,0 +1,32 @@
+# Railway deployment config for the docs site service.
+# See docs/deployment-docs-railway.md for the full setup steps.
+#
+# This file lives in docs-site/ because the Railway service's
+# "Root Directory" is set to docs-site — Railway reads railway.toml
+# from the root directory, and the Dockerfile path below is relative
+# to it. Do NOT move this into the repo root: the repo-root
+# railway.toml belongs to the api service, and the two must not
+# interfere.
+#
+# How it works:
+# - Railway builds docs-site/Dockerfile (Node 22 build stage, then a
+#   tiny `serve` runtime stage) and runs it. No startCommand is set
+#   here on purpose: the Dockerfile CMD is the server, and an explicit
+#   startCommand would override it.
+# - Railway sets $PORT at runtime; the image honours it.
+# - /llms.txt is the healthcheck: it is a real generated file in
+#   dist/, so it only returns 200 when the build actually produced
+#   the site.
+# - restartPolicyType ALWAYS is not available on the Free plan, so
+#   this uses ON_FAILURE (max 10 retries on Free).
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+healthcheckPath = "/llms.txt"
+healthcheckTimeout = 100
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 10
+numReplicas = 1

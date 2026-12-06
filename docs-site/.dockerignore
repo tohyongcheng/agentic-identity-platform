@@ -1,0 +1,5 @@
+# Keep the Docker build context small: node_modules and the built
+# output are produced inside the image, never copied in.
+node_modules
+dist
+.git
