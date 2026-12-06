@@ -6,10 +6,10 @@ import nimbus, {
 import { tableScroll } from "@cloudflare/nimbus-docs/markdown";
 
 const nimbusConfig = defineNimbusConfig({
-  // Docs site for the Agentic Identity Platform (v1.5.0). No public docs
-  // domain exists yet — the canonical origin below is the GitHub Pages
-  // address the static build deploys to; update it when the site moves.
-  site: "https://tohyongcheng.github.io/agentic-identity-platform",
+  // Docs site for the Agentic Identity Platform (v1.5.0). Live at the
+  // Railway docs service URL below; canonical links, sitemap and og
+  // metadata all point there.
+  site: "https://agentic-identity-docs-production.up.railway.app",
   title: "Agentic Identity Platform",
   description:
     "Developer docs for the Agentic Identity Platform — self-hosted, provider-agnostic agentic identity security. Tutorials, how-to guides, reference, and explanation, organised by Diátaxis.",
