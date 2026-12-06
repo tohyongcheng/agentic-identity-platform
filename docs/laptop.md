@@ -35,10 +35,10 @@ the only difference is the config (`AIP_MODE=local` vs `server`, and
   a LAN or the internet.
 - Revocation and audit sync to the team server when online
   (`AIP_TEAM_SERVER`): audit events are queued locally and pushed when
-  connectivity returns. **v0.1 status: the sync queue is a design, not
-  yet implemented** — local audit is authoritative on the device until
-  sync lands in v0.2. Revoking on the team server does not yet revoke
-  local tokens; revoke locally too.
+  connectivity returns. Audit sync is implemented (v0.3, watermarked,
+  deduped — see `docs/audit-sync.md`); local audit is authoritative
+  on the device until a sync succeeds. Revoking on the team server
+  does not revoke local tokens; revoke locally too.
 
 ## Local key storage (honest status)
 

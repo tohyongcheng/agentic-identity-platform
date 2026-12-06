@@ -1,7 +1,7 @@
 # Architecture (summary)
 
-Full spec: the 33-page Architecture Specification v1.1 (PDF) that this repo
-implements — `docs/` in the original project workspace. This file is the
+Full spec: the 37-page Architecture Specification v1.3 (PDF) that this repo
+implements — `spec/` in the original project workspace. This file is the
 short, code-accurate summary for implementers.
 
 ## Seven layers, one contract per layer
@@ -18,8 +18,9 @@ short, code-accurate summary for implementers.
 4. **Policy + gateway** — per-call PDP (allow/deny/step-up), gateway PEP that
    injects the token for an allowed destination only and redacts it back.
 5. **Sandbox runtime** — pluggable adapter (`internal/adapters`).
-6. **Audit + revocation** — signed append-only audit (in-memory + JSON in v0.1),
-   cascading revoke per grant/session/agent/user, SSF/CAEP in v0.2.
+6. **Audit + revocation** — signed hash-chained append-only audit
+   (v0.4c, verifiable per tenant), cascading revoke per
+   grant/session/agent/user, SSF/CAEP signals (v0.4d).
 7. **Enterprise control plane** — multi-tenant, RBAC, one control plane /
    many data planes (BYOC), KMS per tenant (local KMS key in v0.1).
 
