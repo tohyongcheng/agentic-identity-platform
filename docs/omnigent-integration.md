@@ -1,9 +1,20 @@
 # Integrating the Agentic Identity Platform with Omnigent sandboxes
 
-> **Status: design only — nothing here is implemented, pushed, or filed.**
-> Branch: `design-omnigent-integration`. AIP main: `f8c553a` (v1.5.0).
+> **Status: design + minimal slice built.** The design below is
+> unchanged; the first slice is implemented on branch
+> `integration-omnigent-slice` — see `docs/omnigent-slice.md` for
+> what was built (`token-socket` Unix-socket source, Northflank
+> deploy guide, GitHub end-to-end in-VM) and what is still untested
+> (no live Northflank run, no live GitHub OAuth app, no live
+> Omnigent session). Nothing pushed, nothing deployed live.
+> Branch: `design-omnigent-integration` (design) /
+> `integration-omnigent-slice` (slice). AIP main: `f8c553a` (v1.5.0).
 > Omnigent checkout read: `~/workspace/omnigent`, HEAD `d969d67c8`
 > (Yong's session-message rebase work — a recent main, not a release tag).
+>
+> Decisions fixed by Yong (6 Dec 2026): provider is **Northflank
+> BYOC**; he builds his own container image; first credential is
+> **GitHub** (GitLab second, same pattern).
 
 ## 0. What is verified, what is assumed
 
@@ -402,6 +413,17 @@ design, and the mapping below names the Omnigent step it assumes.
 ## 6. What to build first (minimal end-to-end slice) vs later
 
 ### First slice (one provider, one host, one credential)
+
+> **Built** on branch `integration-omnigent-slice` — see
+> `docs/omnigent-slice.md` for the full account. What changed
+> relative to this plan: **Option 1 (Unix-socket source) was built
+> first**, not Option 2 — `token-socket` (`cmd/token-socket`,
+> `internal/tokensocket/`) serves `GET /token` by minting through
+> `POST /v1/exchange`, so no `aip` CLI shell-out is in the trust
+> path at all. The Northflank deploy guide is
+> `deploy/northflank/README.md`. The first live proof (real `gh
+> api` in a sandbox, real Northflank deploy, real GitHub OAuth app)
+> is still to be run by Yong — see `docs/omnigent-slice.md` §5–§9.
 
 1. `POST /v1/agents` lands on main (in flight — finish and merge
    it first; everything else keys off the agent id).

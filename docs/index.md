@@ -23,6 +23,7 @@ what you are trying to do.
 | [Deploying with Docker Compose](deployment-compose.md) | Self-serve Compose guide: published image, Postgres + ClickStack, optional Redis, production checklist. |
 | [Deploying on Railway](deployment-railway.md) | Public demo on Railway's free plan (demo only). |
 | [Deploying the docs site on Railway](deployment-docs-railway.md) | Docs site as a second service in the same Railway project (`agentic-identity-docs`). |
+| [Deploying on Northflank](omnigent-slice.md) | Broker + gateway + token-socket on Northflank BYOC for the Omnigent slice (see `deploy/northflank/`). |
 | [Laptop / local mode](laptop.md) | Single binary on a developer laptop; threat model and key storage. |
 | [Postgres](postgres.md) | Postgres store, migrations, live conformance. |
 | [TLS](tls.md) | In-process TLS. |
@@ -42,6 +43,8 @@ what you are trying to do.
 | [Secrets](secrets.md) | `SecretProvider` interface and free/open-source backends (Infisical, OpenBao, cloud, local). |
 | [Sandbox adapters](adapters/docker.md) | Adapter contract and the live Docker adapter. |
 | [Northflank adapter](adapters/northflank.md) | Northflank BYOC egress proxy as `RouteEgress`. |
+| [Omnigent integration](omnigent-integration.md) | Design: AIP as the credential source behind Omnigent's `credential_proxy` (Northflank BYOC, GitHub first). |
+| [Omnigent minimal slice](omnigent-slice.md) | Built slice: token-socket, Northflank deploy, GitHub end-to-end, what is still untested. |
 | [E2B / Daytona](adapters/e2b-daytona.md) | E2B and Daytona adapters (not live-tested). |
 | [Modal / Vercel / Cloudflare / Microsandbox](adapters/modal-vercel-cloudflare-microsandbox.md) | Those four adapters (not live-tested). |
 

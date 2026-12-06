@@ -21,7 +21,9 @@
 #           block, X-Trace-ID, broker.exchange span in log),
 #           adapters list + northflank not-configured 502,
 #           step-up high-impact tool 403, revoke -> exchange and
-#           gateway denied 403
+#           gateway denied 403, token-socket (Omnigent slice)
+#           serves the demo token over its Unix socket and a fresh
+#           socket after revoke answers 503 (never a stale token)
 #   evidence: verification/evidence/<timestamp>/ (survives cleanup)
 #   cleanup: kills only the server + upstream this run started
 #
@@ -52,6 +54,8 @@ FAIL=0
 FAILED_CHECKS=""
 SERVER_PID=""
 UPSTREAM_PID=""
+TOKEN_SOCKET_PID=""
+TOKEN_SOCKET2_PID=""
 TMPDIR_VERIFY="$(mktemp -d /tmp/aip-verify-XXXXXX)"
 DATA_DIR="$TMPDIR_VERIFY/data"
 BIN="$TMPDIR_VERIFY/aip-server"
@@ -298,6 +302,46 @@ check "exchange-expires-300" "jq -e '.expires_in == 300' $B >/dev/null"
 CODE=$(http_post "$BASE/v1/exchange" "{\"grant_id\":\"$GRANT_ID\",\"audience\":\"evil.example\",\"tool\":\"http.fetch\",\"session_id\":\"ses_verify\"}" "$B")
 check "exchange-wrong-audience-403" "[ $CODE = 403 ]"
 
+# 5b. Omnigent slice: token-socket serves the demo token over its
+#     Unix socket in Omnigent's credential-broker protocol
+#     (GET /token, plain-text body). It authenticates to the broker
+#     with the dev-login session cookie from the harness jar.
+"$GO" build -o "$TMPDIR_VERIFY/token-socket" ./cmd/token-socket
+check "build-token-socket" "[ -x \"$TMPDIR_VERIFY/token-socket\" ]"
+cat > "$TMPDIR_VERIFY/read_socket.py" <<'PYEOF'
+import socket, sys
+path = sys.argv[1]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5)
+try:
+    s.connect(path)
+except OSError:
+    print("STATUS NONE DEMO_TOKEN no BODY_LEN 0")
+    sys.exit(0)
+s.sendall(b"GET /token HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+data = b""
+while True:
+    chunk = s.recv(4096)
+    if not chunk:
+        break
+    data += chunk
+head, _, body = data.partition(b"\r\n\r\n")
+status = head.split(b" ", 2)[1].decode() if b" " in head else "?"
+# Never print the token itself: only whether it is a demo token.
+print(f"STATUS {status} DEMO_TOKEN {'yes' if body.startswith(b'demo_at_') else 'no'} BODY_LEN {len(body)}")
+PYEOF
+SOCK="$TMPDIR_VERIFY/broker.sock"
+"$TMPDIR_VERIFY/token-socket" --socket "$SOCK" --broker-url "$BASE" \
+  --grant-id "$GRANT_ID" --agent-id agt_demo --session-id ses_verify \
+  --audience httpbin.org --permission-set "Read GitHub" \
+  --cookie-file "$JAR" > "$EVIDENCE/token-socket.log" 2>&1 &
+TOKEN_SOCKET_PID=$!
+i=0; while [ ! -S "$SOCK" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+SOCK_OUT=$(python3 "$TMPDIR_VERIFY/read_socket.py" "$SOCK" || true)
+printf '%s\n' "$SOCK_OUT" > "$TMPDIR_VERIFY/sock-out.txt"
+save_evidence "token-socket-read" "$TMPDIR_VERIFY/sock-out.txt"
+check "token-socket-serves-demo-token" "printf '%s' \"$SOCK_OUT\" | grep -q 'STATUS 200 DEMO_TOKEN yes'"
+
 # 6. Gateway call against httpbin.org (real external service, in
 # the seeded policy). /bearer proves injection: it returns 200
 # with authenticated:true only when a Bearer token arrives
@@ -387,6 +431,24 @@ check "exchange-after-revoke-403" "[ $CODE = 403 ]"
 CODE=$(http_post "$BASE/v1/gateway/call" "{\"grant_id\":\"$GRANT_ID\",\"agent_id\":\"agt_demo\",\"session_id\":\"ses_verify\",\"audience\":\"httpbin.org\",\"method\":\"GET\",\"url\":\"https://httpbin.org/bearer\",\"tool\":\"http.fetch\",\"placeholder\":\"oa_cred_demo_xxx\"}" "$B")
 check "gateway-after-revoke-403" "[ $CODE = 403 ]"
 
+# 14b. Omnigent slice, revoke side: a FRESH token-socket (empty
+#      cache) started after the revoke must answer 503 on its first
+#      read — the next mint is dead, and no stale token is served.
+#      (The first socket's cached demo token lives until its 5-min
+#      expiry; that bounded window is the documented trade-off —
+#      see docs/omnigent-slice.md — not a stale-token leak.)
+SOCK2="$TMPDIR_VERIFY/broker2.sock"
+"$TMPDIR_VERIFY/token-socket" --socket "$SOCK2" --broker-url "$BASE" \
+  --grant-id "$GRANT_ID" --agent-id agt_demo --session-id ses_verify \
+  --audience httpbin.org --permission-set "Read GitHub" \
+  --cookie-file "$JAR" > "$EVIDENCE/token-socket2.log" 2>&1 &
+TOKEN_SOCKET2_PID=$!
+i=0; while [ ! -S "$SOCK2" ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+SOCK_OUT2=$(python3 "$TMPDIR_VERIFY/read_socket.py" "$SOCK2" || true)
+printf '%s\n' "$SOCK_OUT2" > "$TMPDIR_VERIFY/sock-out2.txt"
+save_evidence "token-socket-read-after-revoke" "$TMPDIR_VERIFY/sock-out2.txt"
+check "token-socket-503-after-revoke" "printf '%s' \"$SOCK_OUT2\" | grep -q 'STATUS 503'"
+
 # ---------------------------------------------------------------- flush
 # OTEL spans are batched: stop the server with SIGTERM (the
 # graceful-shutdown path flushes the batcher) and only then check
@@ -397,6 +459,10 @@ if [ "${VERIFY_KEEP:-0}" != "1" ] && [ -n "$SERVER_PID" ]; then
     wait "$SERVER_PID" 2>/dev/null
     SERVER_PID=""
 fi
+# Token sockets are this run's processes too — never leave one
+# holding a (demo) grant behind.
+[ -n "$TOKEN_SOCKET_PID" ] && kill "$TOKEN_SOCKET_PID" 2>/dev/null
+[ -n "$TOKEN_SOCKET2_PID" ] && kill "$TOKEN_SOCKET2_PID" 2>/dev/null
 check "otel-broker-exchange-span" "grep -q 'broker.exchange' $EVIDENCE/server.log"
 check "otel-no-token-in-log" "! grep -q 'demo_at_' $EVIDENCE/server.log"
 
