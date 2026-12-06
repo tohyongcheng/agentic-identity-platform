@@ -11,7 +11,7 @@ binary; the exact responses are shown.
 | Path | Command | Best for |
 |---|---|---|
 | Docker image | `docker run -p 8080:8080 ghcr.io/tohyongcheng/agentic-identity-platform:1.5.0` | Trying it with no Go toolchain |
-| Docker Compose | `docker compose up` | Laptop or single server, with Postgres + Jaeger — see [Deploying with Docker Compose](deployment-compose.md) |
+| Docker Compose | `docker compose up` | Laptop or single server, with Postgres + ClickStack — see [Deploying with Docker Compose](deployment-compose.md) |
 | Laptop binary | `go build -o /tmp/aip-server ./cmd/server` then run it (below) | No Docker at all |
 | Helm | `helm install aip deploy/helm/agentic-identity-platform` | Kubernetes / BYOC |
 | Hosted demo | https://agentic-identity-platform-production.up.railway.app | Looking, not running — demo only, see below |
@@ -44,7 +44,7 @@ AIP_DATA_DIR=/tmp/aip-data AIP_DEV_LOGIN=true \
   /tmp/aip-server --mode=local --addr=127.0.0.1:8080
 ```
 
-Or with Docker Compose (Postgres + Jaeger included):
+Or with Docker Compose (Postgres + ClickStack included):
 
 ```sh
 docker compose up

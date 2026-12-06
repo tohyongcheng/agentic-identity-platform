@@ -2,8 +2,8 @@
 
 The self-serve way to run the Agentic Identity Platform on a laptop
 or a single server — no Kubernetes, no Go toolchain. You get the
-api server, Postgres (the server-mode store), and Jaeger (OTEL
-traces), plus an optional Redis for the shared rate limiter.
+api server, Postgres (the server-mode store), and ClickStack (OTEL
+traces, metrics and logs), plus an optional Redis for the shared rate limiter.
 
 ## Prerequisites
 
@@ -25,7 +25,7 @@ This pulls the published image
 `ghcr.io/tohyongcheng/agentic-identity-platform:1.5.0` (multi-arch
 amd64/arm64, cosign-signed, SBOM + SLSA provenance on the
 [Releases](https://github.com/tohyongcheng/agentic-identity-platform/releases)
-page) and starts api + postgres + jaeger. It takes about two minutes
+page) and starts api + postgres + clickstack. It takes about two minutes
 the first time (mostly the Postgres image). Check it is healthy:
 
 ```sh
@@ -40,6 +40,30 @@ this file (`AIP_DEV_LOGIN=true`) so you can try it immediately: log
 in as `admin@acme.example` (any seeded user, no password). **Demo
 only** — see the production checklist below before exposing this
 to anyone else.
+
+### Observability: mint the ClickStack API key
+
+`docker compose up` also starts ClickStack (HyperDX UI on
+http://localhost:8081, OTLP on 4318, ClickHouse on 8123) and the
+api already points at it — but the collector only starts its
+OTLP receivers once a team exists, and ingestion is refused
+without an API key, so do this once:
+
+1. Open http://localhost:8081 and create the first account
+   (this creates the first team).
+2. In the HyperDX UI, create a team API key under
+   **Team Settings → API Keys** and copy it (shown once).
+3. Restart the api with the key as a header (never commit it):
+   ```sh
+   OTEL_EXPORTER_OTLP_HEADERS="authorization=<key>" docker compose up -d api
+   ```
+   Or put it in a `.env` file next to `docker-compose.yml`
+   (`OTEL_EXPORTER_OTLP_HEADERS=authorization=<key>`).
+
+Until the key is set, the api still runs — OTEL exports are
+refused by the collector and nothing appears in the UI. Full
+detail, including querying ClickHouse directly, is in
+[Observability](observability.md).
 
 Pin a version: `AIP_IMAGE_TAG=latest docker compose up -d` pulls
 `:latest`, but never use `:latest` for a deployment you want to

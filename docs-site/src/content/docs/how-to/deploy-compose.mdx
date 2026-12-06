@@ -1,6 +1,6 @@
 ---
 title: Deploy with Docker Compose
-description: Run the platform on a laptop or a single server with Docker Compose — published image, Postgres, and optional Redis and Jaeger.
+description: Run the platform on a laptop or a single server with Docker Compose — published image, Postgres, ClickStack, and optional Redis.
 sidebar:
   order: 1
 ---
@@ -53,7 +53,7 @@ Open http://localhost:8080/ui. Log in via OIDC (see [Set up OIDC and SCIM](/how-
 |---|---|---|
 | Postgres | default (always on) | Shared store: tenants, grants, policies, audit, idempotency, quotas, registry, SSF outbox, DEKs. Without it the server uses the local file store and shared-state guarantees do not hold. |
 | Redis | `docker compose --profile redis up -d` | Shared rate limiter (`AIP_RATE_LIMIT_STORE=redis`, `AIP_REDIS_ADDR=redis:6379`). Without it, Postgres is the default rate-limit store when `DATABASE_URL` is set. |
-| Jaeger | default (always on) | OTEL traces at http://localhost:16686. Set `OTEL_EXPORTER_OTLP_ENDPOINT=jaeger:4318` (already the compose default). |
+| ClickStack | default (always on) | OTEL traces, metrics and logs in the HyperDX UI at http://localhost:8081. The collector only starts its OTLP receivers once a team exists and needs an API key — see [Observability](/explanation/observability/) for how to mint it, then set `OTEL_EXPORTER_OTLP_HEADERS="authorization=<key>"`. |
 
 ## 5. Production notes
 

@@ -12,8 +12,8 @@
 
 ## How to get to it (user POV)
 
-An operator points the server at an OTLP collector (or Jaeger)
-and watches requests flow through exchange and gateway calls as
+An operator points the server at an OTLP collector (ClickStack
+locally) and watches requests flow through exchange and gateway calls as
 traces, with metrics per decision. Locally, they run with
 `AIP_OTEL_STDOUT=true` and read spans from the log.
 
@@ -28,10 +28,13 @@ server log contains a `broker.exchange` span. The saved
 
 ## Gotchas
 
-- No live Jaeger run is possible in this VM (no Docker) — the
-  Jaeger steps in `docs/observability.md` are documented, not
-  verified here. Do not claim a collector integration from the
-  stdout check alone.
+- No live ClickStack run is possible in this VM (no container can
+  start — runc `setns`) — the ClickStack steps in
+  `docs/observability.md` are documented, not verified here. Do
+  not claim a collector integration from the stdout check alone.
+  The exporter-headers path is covered by
+  `TestOTLPHeadersSent` (local OTLP/HTTP stub asserting the
+  `authorization` header arrives).
 - Postgres store, vault encrypt/decrypt, PDP evaluation and the
   SPIRE attestor have no spans yet — their latency sits inside
   the parent span. The harness does not check for them.

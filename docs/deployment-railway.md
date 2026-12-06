@@ -88,7 +88,7 @@ Optional, for a real (non-demo) deployment:
 | `AIP_GITHUB_CLIENT_ID` / `AIP_GITHUB_CLIENT_SECRET` (same for `AIP_GOOGLE_*`, `AIP_SLACK_*`) | Real OAuth providers (see `docs/oauth-providers.md`). Set `AIP_OAUTH_REDIRECT_URL` to `https://<your-railway-domain>/auth/oauth/callback`. |
 | `AIP_SCIM_TOKEN` / `AIP_SCIM_TENANT_ID` | SCIM 2.0 (see `docs/idp.md`). |
 | `DATABASE_URL` | Auto-injected by the Railway Postgres service; set manually only if the reference variable is missing. |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP collector, e.g. a hosted Jaeger/Tempo endpoint. Leave unset for no-op telemetry (see `docs/observability.md`). |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP collector, e.g. a ClickStack or hosted Tempo endpoint. Leave unset for no-op telemetry (see `docs/observability.md`). |
 | `AIP_DPOP_KEY` | Base64 32-byte Ed25519 seed for stable DPoP proofs across restarts (see `docs/proof-tokens.md`). Without it proofs use an ephemeral per-process keypair. |
 
 Do **not** set `PORT` yourself — Railway sets it, and the

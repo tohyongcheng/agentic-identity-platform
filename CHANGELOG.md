@@ -5,6 +5,19 @@ Keep-a-Changelog style. Dates are in Asia/Singapore.
 
 ## [Unreleased]
 
+### Changed
+- Observability backend replaced: Jaeger is gone; the local backend
+  is now ClickStack (ClickHouse + OTel Collector + HyperDX UI,
+  `clickhouse/clickstack-all-in-one:2.42.0`), wired in
+  `docker-compose.yml` (UI on 8081, OTLP 4317/4318, ClickHouse
+  8123). Ingestion needs a team API key, sent as the
+  `authorization` OTLP header — see `docs/observability.md`.
+
+### Added
+- `AIP_OTEL_HEADERS` alias for `OTEL_EXPORTER_OTLP_HEADERS`
+  (standard var wins on conflict); `TestOTLPHeadersSent` proves
+  the header reaches the collector via a local OTLP/HTTP stub.
+
 ## [1.5.0] — 2026-12-06
 
 ### Added

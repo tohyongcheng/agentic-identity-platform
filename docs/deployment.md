@@ -35,7 +35,7 @@ store (see `docs/postgres.md`).
   host-network override below); all four images the file needs
   are present and loadable: `golang:1.24-bookworm`,
   `gcr.io/distroless/static-debian12:nonroot`,
-  `postgres:16-alpine`, `jaegertracing/all-in-one:latest`.
+  `postgres:16-alpine`, `docker.io/clickhouse/clickstack-all-in-one:2.42.0`.
 - **`docker compose up` itself could NOT run in this VM**, for one
   environmental reason, not a compose-file bug: no container can
   start here — runc fails with `setns: operation not permitted`

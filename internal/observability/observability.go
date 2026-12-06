@@ -6,8 +6,12 @@
 // redaction rules, sampler config and exporter choice in one place.
 //
 // Exporters (all free / open source, Apache-2.0):
-//   - OTLP/HTTP to a collector (Jaeger, Grafana, SigNoz, …) when
-//     OTEL_EXPORTER_OTLP_ENDPOINT is set.
+//   - OTLP/HTTP to a collector (ClickStack, Grafana, SigNoz, …) when
+//     OTEL_EXPORTER_OTLP_ENDPOINT is set. The local default backend
+//     is ClickStack (see docs/observability.md); its collector needs
+//     an ingestion API key, sent as the `authorization` OTLP header
+//     (OTEL_EXPORTER_OTLP_HEADERS, or the AIP_OTEL_HEADERS alias).
+//   - stdout trace/metric exporter when AIP_OTEL_STDOUT=true
 //   - stdout trace/metric exporter when AIP_OTEL_STDOUT=true
 //     (local debugging, no collector needed).
 //   - No-op (OTEL no-op tracer/meter) when neither is set — the
@@ -64,9 +68,12 @@ type Config struct {
 	Stdout      bool   // AIP_OTEL_STDOUT — stdout exporter when no endpoint is set
 	Disabled    bool   // OTEL_SDK_DISABLED
 	// Headers are sent to the OTLP endpoint (OTEL_EXPORTER_OTLP_HEADERS,
-	// "k1=v1,k2=v2") — e.g. an API key for a hosted collector.
-	// Never put a secret in a span attribute; headers are transport
-	// auth only and are never logged.
+	// "k1=v1,k2=v2") — e.g. an API key for a hosted collector. The
+	// AIP_OTEL_HEADERS alias is merged underneath it (standard var
+	// wins on a key conflict). ClickStack needs
+	// "authorization=<team API key>" — without it the collector
+	// refuses ingestion. Never put a secret in a span attribute;
+	// headers are transport auth only and are never logged.
 	Headers map[string]string
 }
 
@@ -82,8 +89,21 @@ func ConfigFromEnv() Config {
 		SamplerArg:  os.Getenv("OTEL_TRACES_SAMPLER_ARG"),
 		Stdout:      os.Getenv("AIP_OTEL_STDOUT") == "true",
 		Disabled:    os.Getenv("OTEL_SDK_DISABLED") == "true",
-		Headers:     parseHeaders(os.Getenv("OTEL_EXPORTER_OTLP_HEADERS")),
+		Headers:     mergeHeaders(parseHeaders(os.Getenv("AIP_OTEL_HEADERS")), parseHeaders(os.Getenv("OTEL_EXPORTER_OTLP_HEADERS"))),
 	}
+}
+
+// mergeHeaders merges alias headers underneath standard headers:
+// the standard var wins on a key conflict.
+func mergeHeaders(alias, standard map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range alias {
+		out[k] = v
+	}
+	for k, v := range standard {
+		out[k] = v
+	}
+	return out
 }
 
 // parseHeaders parses "k1=v1,k2=v2" (malformed pairs are dropped).
