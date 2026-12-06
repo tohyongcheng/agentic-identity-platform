@@ -1,0 +1,38 @@
+---
+title: CLI reference
+description: The aip command-line client — login, health, exchange, mint, revoke, list, get-session.
+sidebar:
+  order: 3
+---
+
+`aip` speaks the same REST API as the UI — it adds no new surface. Build it:
+
+```sh
+go build -o /tmp/aip ./cmd/aip
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `aip login` | Log in and store the session cookie. `aip login --email <email>` (dev login when enabled). Cookie goes to `~/.aip/session.json` (0600). |
+| `aip health` | `GET /healthz` — status, mode, version, observability. No auth. |
+| `aip exchange` | Exchange a grant for a 5-minute, audience-bound token (`POST /v1/exchange`). |
+| `aip mint` | Mint a machine-secret lease (`POST /v1/mint`). The lease value is shown once. |
+| `aip revoke` | Cascading revoke (`POST /v1/revoke`). |
+| `aip list` | List a resource (tenants, teams, agents, grants, connections, policies, audit, sessions, …). Cursor pagination applies. |
+| `aip get-session` | Fetch one session record (`GET /v1/sessions/{id}`). |
+
+## Configuration
+
+| Variable | Default | Notes |
+|---|---|---|
+| `AIP_SERVER_URL` | `http://localhost:8080` | Server to talk to. |
+| `AIP_GATEWAY_KEY` | — | Gateway auth when `gatewayAuthStrict` applies. |
+| `AIP_SESSION_FILE` | `~/.aip/session.json` | Where the session cookie is stored. |
+| `AIP_TLS_INSECURE` | `false` | Dev only — skip TLS verification. Never set it for a real server. |
+
+## Notes
+
+- The CLI is built in CI (`go build ./cmd/aip`).
+- Exception tokens for CLI/SDK use are issued by the server (`POST /v1/tokens/exception`): 5–15 min TTL, narrowed scopes, justification + review date required, DPoP-bound when a public key is supplied, auto-revoked on session end, agent suspension, user deprovisioning, or grant revocation.

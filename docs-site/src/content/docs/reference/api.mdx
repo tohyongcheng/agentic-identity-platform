@@ -1,0 +1,171 @@
+---
+title: API reference
+description: Every endpoint of the Agentic Identity Platform API (v1.5.0), generated from openapi.yaml — 65 paths, OpenAPI 3.1.
+sidebar:
+  order: 1
+---
+
+Full machine-readable spec: [`openapi.yaml`](https://github.com/tohyongcheng/agentic-identity-platform/blob/main/openapi.yaml) (OpenAPI 3.1, **65 paths**). CI validates that it parses and has at least 40 paths. This page is generated from that spec — if it and the spec disagree, the spec wins; please file an issue.
+
+Base URL: `http://localhost:8080` (local) or your server's URL. All `/v1/*` endpoints are JSON in, JSON out. Most need a session cookie from login; `/healthz` needs no auth. See [Errors](/reference/errors/) and [Configuration](/reference/configuration/) for the auth and env-var details.
+
+## Authentication
+
+```sh
+# Dev login (only when AIP_DEV_LOGIN=true — demo/evaluation only)
+curl -s -c cookies.txt -H 'Content-Type: application/json' \
+  -d '{"email":"admin@acme.example"}' http://127.0.0.1:8080/auth/dev-login
+# Then pass -b cookies.txt on every call.
+```
+
+Production login is OIDC: `GET /auth/login?provider=entra|okta|google|generic` → IdP → `GET /auth/callback`. See [Set up OIDC and SCIM](/how-to/oidc-scim/).
+
+## Step-up (202)
+
+A high-impact call does not fail — it returns **HTTP 202** `{"step_up_required":true,"approval_id":"apr_…","reason":"…"}`. Approve it (`POST /v1/approvals/{id}/approve`), then retry the original call with `"approval_id":"apr_…"`. The approval is consumed on first use — a second resume is refused.
+
+## Cursor pagination
+
+Every list endpoint accepts `?limit=` (default 50, clamped 1–200) and `?cursor=` (opaque) and returns `next_cursor` (omitted/empty on the last page).
+
+## Idempotency keys
+
+`POST /v1/exchange` and `POST /v1/mint` accept an `Idempotency-Key` header. A retry with the same key, endpoint and tenant returns the stored 200 response byte-identically (`X-Idempotency-Replayed: true`) instead of minting a second token or lease. Only 200s are stored; step-up 202s and errors are never replayed. Keys live 24h; the store caps at 10,000 entries.
+
+## Tool registry and signed agent cards
+
+| Method | Path | Summary |
+|---|---|---|
+| `GET` | `/.well-known/agent-card.json` | A2A discovery — public signed agent card for ?agent_id=… |
+| `GET` | `/v1/tools` | Tool registry — list the tenant's tools with description hashes (v0.5b) |
+| `POST` | `/v1/tools` | Tool registry — register a tool; the platform computes its description hash (Admin/SecOps/TeamAdmin) |
+| `GET` | `/v1/tools/{id}` | Tool registry — get one tool |
+| `POST` | `/v1/tools/{id}/revoke` | Tool registry — revoke a tool; revoked tools can never be called again |
+
+## Gateway
+
+| Method | Path | Summary |
+|---|---|---|
+| `POST` | `/a2a` | A2A gateway — JSON-RPC 2.0 message/send; same policy path as MCP and REST |
+| `POST` | `/mcp` | MCP gateway — JSON-RPC 2.0 (initialize, ping, tools/list, tools/call); every call goes through registry hash verification, PDP, broker exchange and the destination-bound gateway |
+| `POST` | `/v1/gateway/call` | Gateway proxy call — policy check, exchange, inject token, redact response |
+
+## Auth, OIDC, OAuth, SCIM
+
+| Method | Path | Summary |
+|---|---|---|
+| `GET` | `/auth/callback` | OIDC callback |
+| `GET` | `/auth/connect` | OAuth connect — redirect a logged-in user to a real provider (github\|google\|slack) for authorisation, PKCE S256 |
+| `POST` | `/auth/dev-login` | Dev login (only when AIP_DEV_LOGIN=true) |
+| `GET` | `/auth/login` | OIDC login redirect (?provider=entra\|okta\|google\|generic) |
+| `GET` | `/auth/oauth/callback` | OAuth callback — exchanges the code for a refresh token, encrypts it into a Connection, never returns it |
+| `GET` | `/scim/v2/Groups` | SCIM 2.0 — list Groups (backed by Teams) |
+| `POST` | `/scim/v2/Groups` | SCIM 2.0 — create Group (Team) |
+| `GET` | `/scim/v2/ServiceProviderConfig` | SCIM 2.0 — service provider config (honest: patch + filter supported; bulk, etag, sort unsupported) |
+| `GET` | `/scim/v2/Users` | SCIM 2.0 — list Users (filter userName eq only), bearer AIP_SCIM_TOKEN |
+| `POST` | `/scim/v2/Users` | SCIM 2.0 — create User (group names map to roles; first group creates/finds the Team) |
+| `DELETE` | `/scim/v2/Users/{id}` | SCIM 2.0 — deprovision User (never hard-deletes; cascades revocation) |
+| `GET` | `/scim/v2/Users/{id}` | SCIM 2.0 — get User |
+| `PATCH` | `/scim/v2/Users/{id}` | SCIM 2.0 — patch User (active=false deprovisions and cascades revocation) |
+| `PUT` | `/scim/v2/Users/{id}` | SCIM 2.0 — replace User (fields provided are applied as replaces) |
+| `GET` | `/v1/me` | Current user |
+
+## Health and local status
+
+| Method | Path | Summary |
+|---|---|---|
+| `GET` | `/healthz` | Health check (includes observability status — see docs/observability.md) |
+| `GET` | `/v1/local/status` | Local/laptop mode status (keychain backend, team server) |
+
+## Sandboxes and adapters
+
+| Method | Path | Summary |
+|---|---|---|
+| `GET` | `/v1/adapters` | Sandbox adapter capability profiles |
+| `POST` | `/v1/sandbox/create` | Create a sandbox session via an adapter |
+| `DELETE` | `/v1/sandbox/{session_id}` | Destroy a sandbox session |
+
+## Tenants, teams, agents, grants, connections, policies
+
+| Method | Path | Summary |
+|---|---|---|
+| `GET` | `/v1/agents` | List agents |
+| `GET` | `/v1/agents/{id}/card` | Signed agent card — get the agent's Ed25519-signed A2A card (verified before serving) |
+| `POST` | `/v1/agents/{id}/card` | Signed agent card — issue a signed A2A card for an agent (Admin/SecOps/AgentOwner) |
+| `POST` | `/v1/agents/{id}/card/revoke` | Signed agent card — revoke a card; revoked cards are refused by every serving path and survive restart (v1.1); re-issuing clears the revocation |
+| `GET` | `/v1/connections` | List connections (refresh tokens never exposed) |
+| `POST` | `/v1/connections` | Connect account (refresh token stored encrypted) |
+| `GET` | `/v1/grants` | List grants (users see only their own) |
+| `POST` | `/v1/grants` | Create grant |
+| `GET` | `/v1/permission-sets` | v1.0: distinct permission sets from grants, with grant counts (cursor-paginated) |
+| `GET` | `/v1/policies` | List policies |
+| `POST` | `/v1/policies` | Create policy |
+| `GET` | `/v1/policy-tools` | v1.0: tools named in policies (allowed/denied/high_impact) — a derived view, not the signed tool registry (which lives at /v1/tools) |
+| `GET` | `/v1/revocations` | v1.0: revocation log (audit events with action revoke, chronological, cursor-paginated) |
+| `GET` | `/v1/sessions` | v1.0: list the tenant's sessions (cursor-paginated) |
+| `GET` | `/v1/sessions/{id}` | v1.0: get one session (tenant-scoped; cross-tenant is 404) |
+| `GET` | `/v1/teams` | List teams |
+| `POST` | `/v1/teams` | Create team |
+| `GET` | `/v1/tenants` | List tenants |
+| `POST` | `/v1/tenants` | Create tenant (Tenant Admin / SecOps) — accepts max_delegation_depth (v0.4e, default 3, clamped 1..10) |
+| `PUT` | `/v1/tenants/{id}` | Update a tenant (Tenant Admin / SecOps) — max_delegation_depth (v0.4e) |
+
+## Approvals (step-up)
+
+| Method | Path | Summary |
+|---|---|---|
+| `GET` | `/v1/approvals` | Approval inbox — pending step-up approvals, role-scoped (v0.4a, see docs/approvals.md) |
+| `POST` | `/v1/approvals` | Open a step-up approval manually (the normal path is automatic: a PDP step-up returns 202 with approval_id) |
+| `GET` | `/v1/approvals/{id}` | Get one approval |
+| `POST` | `/v1/approvals/{id}/approve` | Approve — one approver's vote; critical actions need two distinct approvers |
+| `POST` | `/v1/approvals/{id}/deny` | Deny — one denial ends the approval immediately |
+
+## Attestation
+
+| Method | Path | Summary |
+|---|---|---|
+| `POST` | `/v1/attest` | Attest an agent workload (Tenant Admin / SecOps) — returns attestation without SVID raw material; 501 when no attestor is configured |
+| `POST` | `/v1/attest/remote` | Peer attestation (v1.3) — attest a workload on this host for a peer AIP server; bearer AIP_ATTEST_PEER_TOKEN; returns attestation without SVID bytes; 501 when no peer token is configured |
+
+## Audit
+
+| Method | Path | Summary |
+|---|---|---|
+| `GET` | `/v1/audit` | Audit log (newest first |
+| `POST` | `/v1/audit/export-now` | Re-export chained audit events to the configured SIEM sink(s) (Admin/SecOps) |
+| `POST` | `/v1/audit/prune` | Audit retention prune (Admin/SecOps) — deletes a tenant's events older than retention; anchor kept so the chain still verifies |
+| `POST` | `/v1/audit/sync` | Audit sync receive — batch of audit events from a local instance, deduped by event ID (sync token or gateway key); incoming hashes verified standalone, tampered events rejected |
+| `POST` | `/v1/audit/sync-now` | Audit sync now — push queued local events to the team server (Admin/SecOps) |
+| `GET` | `/v1/audit/sync/status` | Audit sync status — configured, pending count, last error |
+| `GET` | `/v1/audit/verify` | Audit log (newest first) |
+
+## Broker — exchange, mint, revoke
+
+| Method | Path | Summary |
+|---|---|---|
+| `POST` | `/v1/exchange` | Exchange a grant for a short-lived, audience-bound access token |
+| `POST` | `/v1/mint` | Mint a short-lived dynamic machine secret (lease, shown once) |
+| `GET` | `/v1/rate-limits` | Remaining rate-limit tokens per scope (Tenant Admin / SecOps; v0.4b, see docs/rate-limiting.md) |
+| `POST` | `/v1/revoke` | Cascading revocation (grant \| session \| agent \| user) |
+| `POST` | `/v1/tokens/exception` | Mint a documented exception token for a CLI/SDK that cannot proxy (v0.4b, see docs/proof-tokens.md) |
+| `GET` | `/v1/tokens/exceptions` | Agent registry view of exception tokens, tenant-scoped (v0.4b) |
+| `POST` | `/v1/tokens/exceptions/{id}/revoke` | Revoke one exception token (Tenant Admin / SecOps) |
+| `POST` | `/v1/tokens/exceptions/{id}/verify-proof` | Verify a DPoP proof presented with an exception token, against the public key recorded at mint time (v0.4b) |
+
+## Keys and secrets
+
+| Method | Path | Summary |
+|---|---|---|
+| `POST` | `/v1/keys/rotate` | Rotate keys (Tenant Admin / SecOps, v0.4e): kind=team-dek rotates a team's DEK, kind=master re-wraps every DEK under a new master key — no restart; key material never returned or logged |
+| `POST` | `/v1/keys/shred` | Crypto-shred keys (Tenant Admin / SecOps, v0.4e): scope=team\|tenant — every ciphertext under that scope becomes permanently undecryptable |
+| `POST` | `/v1/secrets/revoke-all` | Break-glass: revoke every lease/secret for the caller's tenant |
+| `POST` | `/v1/secrets/rotate` | Rotate a named secret (Tenant Admin / SecOps) — response has name + version only, never a value |
+
+## Revocation signals (SSF/CAEP)
+
+| Method | Path | Summary |
+|---|---|---|
+| `GET` | `/v1/signals` | List recent SSF/CAEP events, newest first (Tenant Admin / SecOps / Auditor) |
+| `POST` | `/v1/signals/idp/{provider}` | IdP CAEP/RISC receiver (v1.2) — accept one RS256-signed SET pushed by an IdP (Entra/Okta/Google); provider must be configured or all signals are refused; 202 `{"accepted": …}` |
+| `GET` | `/v1/signals/latency` | SSF/CAEP propagation latency stats vs the 10s target (Tenant Admin / SecOps / Auditor) |
+| `POST` | `/v1/signals/receive` | SSF/CAEP receiver — accept one signed SET (RFC 8417, HS256), verify and apply it idempotently; 202 `{"accepted": …}` |

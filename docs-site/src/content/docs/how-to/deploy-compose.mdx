@@ -1,0 +1,71 @@
+---
+title: Deploy with Docker Compose
+description: Run the platform on a laptop or a single server with Docker Compose — published image, Postgres, and optional Redis and Jaeger.
+sidebar:
+  order: 1
+---
+
+**Goal:** a single-server deployment with the published image, Postgres as the shared store, and optional Redis for the shared rate limiter.
+
+**You need:** Docker with Compose v2, and the repo checked out. No Go toolchain.
+
+## 1. Choose the image
+
+The default service uses the published image — no build step:
+
+```sh
+docker compose pull
+docker compose up -d
+```
+
+That pulls `ghcr.io/tohyongcheng/agentic-identity-platform:1.5.0` (multi-arch, cosign-signed). To build from source instead:
+
+```sh
+docker compose --profile build up --build -d
+```
+
+## 2. Set the required variables
+
+Create a `.env` file beside `docker-compose.yml` (never commit it):
+
+```sh
+AIP_MODE=server
+AIP_DEV_LOGIN=false
+AIP_MASTER_KEY=<64 hex chars — openssl rand -hex 32>
+AIP_SESSION_SECRET=<long random string — openssl rand -hex 32>
+DATABASE_URL=postgres://aip:aip-password@postgres:5432/aip
+```
+
+`AIP_MASTER_KEY` wraps every per-team DEK. Without it the server starts with an ephemeral dev key and vault data is lost on restart. `AIP_DEV_LOGIN` must be `false` on any shared deployment — dev login lets anyone sign in as any seeded user with no password.
+
+## 3. Verify
+
+```sh
+curl -s http://localhost:8080/healthz
+# {"mode":"server","status":"ok","version":"1.5.0", ...}
+```
+
+Open http://localhost:8080/ui. Log in via OIDC (see [Set up OIDC and SCIM](/how-to/oidc-scim/)) — there is no dev login on this deployment by design.
+
+## 4. Optional services
+
+| Profile / service | Enable with | What it gives |
+|---|---|---|
+| Postgres | default (always on) | Shared store: tenants, grants, policies, audit, idempotency, quotas, registry, SSF outbox, DEKs. Without it the server uses the local file store and shared-state guarantees do not hold. |
+| Redis | `docker compose --profile redis up -d` | Shared rate limiter (`AIP_RATE_LIMIT_STORE=redis`, `AIP_REDIS_ADDR=redis:6379`). Without it, Postgres is the default rate-limit store when `DATABASE_URL` is set. |
+| Jaeger | default (always on) | OTEL traces at http://localhost:16686. Set `OTEL_EXPORTER_OTLP_ENDPOINT=jaeger:4318` (already the compose default). |
+
+## 5. Production notes
+
+- Run behind TLS — terminate at a reverse proxy, or set `AIP_TLS_CERT` / `AIP_TLS_KEY` for in-process TLS (min TLS 1.2; setting exactly one of them is a startup fatal).
+- Back up the `pg-data` volume. The `aip-data` volume holds the file store only when Postgres is not configured.
+- Set `AIP_CARD_SIGNING_KEY` and `AIP_DPOP_KEY` from a secret manager — both are ephemeral per process when unset, so cards and DPoP keys do not survive a restart.
+- Upgrade by changing the image tag and running `docker compose pull && docker compose up -d`.
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `api` exits, "postgres without DATABASE_URL is a startup fatal" | You set `AIP_RATE_LIMIT_STORE=postgres` without `DATABASE_URL`. Either set `DATABASE_URL` or remove the rate-limit override. |
+| `/healthz` returns the wrong version | You are running a stale local image — `docker compose pull` first, or the `build` profile rebuilt an old checkout. |
+| `docker compose up` fails with `setns: operation not permitted` | Your host cannot start containers at all (this VM has the same limit). Compose itself is fine — the host is the problem; use the laptop binary path in [First run](/tutorials/first-run/) instead. |

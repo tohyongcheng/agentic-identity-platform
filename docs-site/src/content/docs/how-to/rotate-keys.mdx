@@ -1,0 +1,58 @@
+---
+title: Rotate and shred keys
+description: Rotate a team's DEK or the master key without a restart, and crypto-shred a scope when it must never decrypt again.
+sidebar:
+  order: 7
+---
+
+**Goal:** key rotation with no downtime, and a break-glass shred that is irreversible by design.
+
+**You need:** Tenant Admin or SecOps role. Key material is never returned by any API and never logged.
+
+## Rotate a team's DEK
+
+```sh
+curl -s -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"kind":"team-dek","team_id":"<TEAM_ID>"}' \
+  http://127.0.0.1:8080/v1/keys/rotate
+```
+
+The old DEK is retired and a new version is minted; refresh tokens sealed under the old DEK keep decrypting until they are re-sealed. With Postgres (v1.4+), the rotation is persisted (`dek_keys`) so every replica sees it.
+
+## Rotate the master key
+
+```sh
+curl -s -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"kind":"master"}' \
+  http://127.0.0.1:8080/v1/keys/rotate
+```
+
+Master rotation re-wraps every DEK under the new master key, with no restart. It reloads all persisted DEKs (including other replicas'), re-wraps them, and persists the result — rolling the persisted rows back on failure. A replica with the wrong master key fails closed.
+
+## Rotate a named secret
+
+```sh
+curl -s -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"name":"<SECRET_NAME>"}' \
+  http://127.0.0.1:8080/v1/secrets/rotate
+```
+
+Response has name + version only, never a value. Only the broker ever reads the vault — see [Architecture](/explanation/architecture/).
+
+## Shred a scope
+
+```sh
+curl -s -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"scope":"team","team_id":"<TEAM_ID>"}' \
+  http://127.0.0.1:8080/v1/keys/shred
+```
+
+Shredding deletes the persisted wrapped DEKs for that scope, so every ciphertext under it becomes permanently undecryptable — on all replicas immediately, because the vault reloads the scope from Postgres on every decrypt. This is irreversible. There is no un-shred.
+
+## Break-glass: revoke everything
+
+```sh
+curl -s -b cookies.txt -X POST http://127.0.0.1:8080/v1/secrets/revoke-all
+```
+
+Revokes every lease/secret for the caller's tenant. Audited; use it when you believe a scope is compromised and you want everything dead now, then rotate.

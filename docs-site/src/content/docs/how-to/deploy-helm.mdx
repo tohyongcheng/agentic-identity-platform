@@ -1,0 +1,63 @@
+---
+title: Deploy with Helm
+description: Run the platform on Kubernetes / BYOC with two replicas, a PDB, probes, and Postgres-backed shared state.
+sidebar:
+  order: 2
+---
+
+**Goal:** a multi-replica Kubernetes deployment where the shared-state guarantees actually hold.
+
+**You need:** a Kubernetes cluster, Helm 3, and a Postgres instance the cluster can reach (or the Postgres subchart).
+
+## 1. Wire the database — first, because it is the part that used to be broken
+
+Before v1.5 the chart never set `DATABASE_URL` at all, so two replicas each ran the in-memory store and none of the shared-state guarantees held. That is fixed: the chart now injects it from `database.url` (dev/kind only) or `database.existingSecret` (production).
+
+Production — a Secret holding a `DATABASE_URL` key:
+
+```sh
+kubectl create secret generic aip-db --from-literal=DATABASE_URL='postgres://aip:<password>@postgres:5432/aip'
+helm install aip deploy/helm/agentic-identity-platform \
+  --set database.existingSecret=aip-db \
+  --set image.tag=1.5.0
+```
+
+Dev / kind only — a plain value:
+
+```sh
+helm install aip deploy/helm/agentic-identity-platform \
+  --set database.url='postgres://aip:aip-password@postgres:5432/aip'
+```
+
+`database.existingSecret` takes precedence over `database.url` when both are set. `AIP_MASTER_KEY` must come from a KMS-backed Secret, never from values.
+
+## 2. Check what was rendered
+
+```sh
+helm template aip deploy/helm/agentic-identity-platform --set database.existingSecret=aip-db | grep -A2 DATABASE_URL
+helm lint deploy/helm/agentic-identity-platform
+```
+
+The Deployment renders 2 replicas, a PodDisruptionBudget (`minAvailable: 1`), liveness/readiness probes on `/healthz`, resource limits (100m/128Mi requests, 500m/512Mi limits), and preferred pod anti-affinity.
+
+## 3. Verify
+
+```sh
+kubectl rollout status deploy/aip
+kubectl get pods -l app=agentic-identity-platform   # both Ready
+kubectl port-forward svc/aip 8080:8080
+curl -s http://localhost:8080/healthz
+# {"mode":"server","status":"ok","version":"1.5.0", ...}
+```
+
+## 4. Ingress and TLS
+
+Ingress is off by default (`ingress.enabled: false`). Enable it and set `ingress.host`; terminate TLS at the ingress, or set `tls.enabled: true` to serve TLS in-process from a Secret (`AIP_TLS_CERT` / `AIP_TLS_KEY`).
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| Replicas disagree about revocation or quotas | `DATABASE_URL` is not reaching the pods — check `kubectl get deploy aip -o yaml` for the env var. Without Postgres each replica has its own in-memory store. |
+| `helm template` renders no `DATABASE_URL` | You are on a chart older than v1.5, or you passed neither `database.url` nor `database.existingSecret`. |
+| Live multi-replica K8s test | Not run in this VM — no container can start there (`runc setns`). The runnable path is `scripts/k8s/install-kind.sh` on a machine with working Docker; it installs kind/kubectl/helm, loads the image, installs Postgres and the chart with 2 replicas, and runs the four live checks. |

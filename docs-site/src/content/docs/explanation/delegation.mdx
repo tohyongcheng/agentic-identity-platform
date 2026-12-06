@@ -1,0 +1,41 @@
+---
+title: Delegation model
+description: Grants, intersection, and sub-agent chains — and why the broker verifies the chain itself.
+sidebar:
+  order: 3
+---
+
+## Grants are delegations, not permissions
+
+A grant is a human delegating a named permission set to a specific agent, for specific services, with an expiry. It has an owner (the user who created it), an agent, and a revocation handle. It is not a role and it is not a capability list — it is a *delegation*, and delegations have the properties that matter: who gave it, to whom, for what, until when, and how to take it back.
+
+Only the grant's owner can exchange it, and only for the agent named in it. Users see only their own grants.
+
+## Effective permission is an intersection
+
+When a token is minted, its `effective_permissions` are the **intersection** of the user's authority and the agent's capability — never the union, never the root grant's permissions alone. A user cannot delegate what they do not have; an agent cannot receive what it cannot do. Either side narrows; neither side widens.
+
+One subtlety: a hop whose live grants list **no scopes** imposes no narrowing — an empty scope list is the identity element of the intersection, not an empty set. Grants carry their control in the named `permission_set` when no scopes are listed (the seeded/demo grants do this). Only when two hops state *disjoint non-empty* scope sets does the intersection come out empty, and that chain is denied.
+
+## Sub-agent chains narrow only
+
+`POST /v1/exchange` takes `act_chain`: agent IDs, root first, leaf last. An empty chain means a direct call by the grant's agent. For every hop the broker checks:
+
+1. The agent is registered, in the same tenant as the grant, and not suspended.
+2. The agent holds at least one **live** grant (not revoked, not expired) for the same user as the root grant.
+3. No agent appears twice (no cycles).
+4. The leaf hop is the grant's agent — the exchange is made under that grant, so the chain must end there.
+5. Chain length is within the tenant's delegation depth limit (default 3, clamped 1–10, settable per tenant).
+
+The token is minted with the intersection of every hop's live grant permissions. A child that asks for a broader scope than the intersection allows is denied.
+
+## Why the broker verifies the chain itself
+
+`act_chain` is never trusted from the caller. The caller *supplies* a chain; the broker *verifies* it against live grants and attestation, and a forged chain never reaches the audit log as a verified chain — the denial is audited with the caller's supplied chain and the reason. Trusting the caller's claim about who delegated to whom would make the whole model decorative: any agent could claim a root grant it never received.
+
+Per-hop attestation (v1.1, cross-host in v1.3) extends this: each hop's registered SPIFFE ID is checked through the attestor, and a hop that cannot be attested, or whose SVID is expired, is refused. With no attestor configured the broker behaves as before — no attestation enforcement — which is the v0.1 behaviour, honestly labelled as such.
+
+## What is still not verified
+
+- Chain hops are verified against **live grants**, not per-hop session tokens. A hop proves "this agent holds a live grant for this user", not "this hop is running in a live session". Per-hop session binding is a follow-up.
+- The named `permission_set` is checked by equality against the root grant. A registry of named permission sets with subset relations (so a child can request a strictly narrower named set) is a follow-up.

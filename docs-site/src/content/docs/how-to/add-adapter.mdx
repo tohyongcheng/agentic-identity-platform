@@ -1,0 +1,36 @@
+---
+title: Add a sandbox adapter
+description: Add a sandbox runtime behind the adapter contract — the agent runs there, the broker and gateway stay outside it.
+sidebar:
+  order: 9
+---
+
+**Goal:** a new sandbox provider (or a local one) that the platform can create, attest, inject placeholders into, and destroy — without changing identity, delegation, policy, or audit.
+
+**You need:** Go, and the provider's credentials if it is a hosted sandbox.
+
+## 1. Implement the contract
+
+`internal/adapters` defines the contract: `Create`, `Destroy`, `Attest`, `InjectPlaceholder`, `RouteEgress`, `Observe`. One session is one isolated unit (a container, a microVM, a Seatbelt profile — whatever the provider offers). Implement it against the provider's API, stdlib-first where possible.
+
+Rules the contract enforces, and your adapter must not break:
+
+- The sandbox gets a **placeholder only** (`oa_cred_…`), never a real secret. The gateway injects the real token on egress.
+- Egress is default-deny unless the adapter routes it through the platform's egress rules.
+- `Destroy` must actually remove the session — the conformance suite checks this.
+
+## 2. Register it
+
+Add the adapter to the registry in `internal/adapters` (see the existing `local`, `docker`, `northflank`, `e2b`, `daytona`, `modal`, `vercel`, `cloudflare`, and `microsandbox` adapters for the pattern) and its env vars to [Configuration](/reference/configuration/). Without credentials the adapter must return a clear "not configured" error — never a silent fallback, never a faked success.
+
+## 3. Prove it with the conformance suite
+
+`internal/conformance` drives any adapter through the contract only, plus an optional content reader, and checks: `no-secret-in-sandbox`, `secret-scan`, `destroy-removes`, `cross-tenant-isolation`, and a two-adapter portability check. Run it against your adapter; the suite is designed to catch a leak (there is a test proving it does).
+
+```sh
+go test ./internal/conformance/ -run TestConformance -v
+```
+
+## 4. Document the honest limits
+
+State what the adapter does and does not guarantee. The local adapter's capability profile says plainly that it is **not** a security boundary — local mode is for the developer's own agents on a trusted laptop. If your adapter cannot guarantee isolation, say so in its profile rather than letting users assume it.

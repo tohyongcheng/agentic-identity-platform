@@ -1,0 +1,29 @@
+---
+title: Revocation model
+description: Cascading revocation, SSF/CAEP signals, and why the shared revocation table exists.
+sidebar:
+  order: 4
+---
+
+## Revocation must be immediate and total
+
+A grant that cannot be revoked is not a delegation — it is a gift. Revocation in this platform is cascading and immediate: revoking a user revokes their grants and sessions; revoking an agent revokes its grants; revoking a grant denies the next exchange for it, with `grant_revoked`. There is no grace period and no cache to wait out.
+
+Revoking a grant also revokes the refresh token at the OAuth provider, best-effort and audited per grant (`provider_revoke` allow/deny): GitHub `DELETE /applications/{client_id}/token`, Google `POST oauth2.googleapis.com/revoke`, Slack `POST auth.revoke`. A provider failure never fails the local revoke — local state is what the platform enforces, and the provider is a best-effort cleanup, not a dependency.
+
+## Why signals *and* a shared table
+
+Revocation propagates two ways, and the redundancy is deliberate:
+
+1. **Signed SSF/CAEP signals.** Every broker revoke transmits a signed Security Event Token (RFC 8417, HS256) to local consumers and HTTP receivers. Inbound signals (`POST /v1/signals/receive`) are verified and applied idempotently — applying the same signal twice is a no-op, so retries are safe. The outbox retries down receivers (10 attempts, backoff to 60s, then dead-letter), and a persistent `jti` replay store dedupes across processes and restarts.
+2. **The shared revocation table.** With Postgres, `Broker.Revoke` records the revocation in the `revocations` table, and `Exchange` consults it for grant / session / agent / user on every call. A revoke on replica A denies on replica B even if B missed the SSF signal or its store still shows the subject live.
+
+Either mechanism alone has a failure mode: signals can be missed (a receiver down, a network partition), and a table alone is a poll, not a push — a replica that only reads the table learns about a revocation on its next exchange, which is fine for exchanges but too slow for a gateway that needs to stop an in-flight session. Together they cover both: the signal pushes, the table catches what the push missed. Latency is measured, not assumed: `GET /v1/signals/latency` reports count/p50/p95/max against the 10s target.
+
+## IdP signals
+
+Identity providers can push revocation events too (`POST /v1/signals/idp/{provider}`, Entra / Okta / Google). The SET is RS256-signed and verified against the IdP's JWKS; no session auth is needed because the SET is the auth. A session-revoked event with a `session_id` revokes that session; other events revoke the user. An unknown subject is accepted (202) but not applied — the platform records that it could not apply it, rather than failing the IdP's delivery. An unconfigured provider refuses everything (401).
+
+## Why revocation is audited, not silent
+
+Every revocation is an audit event, and the audit log is hash-chained. That matters because revocation is the control you reach for when something has already gone wrong — and afterwards, "who revoked what, when, and why" is the first question anyone asks. A revoke that left no trace would be indistinguishable from a grant that simply expired.

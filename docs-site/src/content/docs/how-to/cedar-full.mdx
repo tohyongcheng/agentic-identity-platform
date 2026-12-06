@@ -1,0 +1,55 @@
+---
+title: Configure the Cedar-full PDP
+description: Run the real Cedar authorizer as the policy decision point, with Cedar language policies.
+sidebar:
+  order: 6
+---
+
+**Goal:** replace the built-in PDP with the full Cedar engine, without changing anything else.
+
+**You need:** a running server (v1.5.0+) and a `.cedar` policy file.
+
+## 1. Write a Cedar policy
+
+```cedar
+permit(
+  principal == Agent::"agt_demo",
+  action == Action::"http.fetch",
+  resource == Resource::"api.github.com"
+);
+
+forbid(
+  principal,
+  action == Action::"email.send",
+  resource
+);
+```
+
+The platform maps each call to Cedar entities: principal `Agent::"<agentID>"` (attributes: tenant, team, session), action `Action::"<tool>"`, resource `Resource::"<destination>"` (attribute: host), context `{callCount, callsToday, tenantCallsToday, grant}`. A working document ships at `examples/cedar/policies.cedar`.
+
+## 2. Point the server at it
+
+```sh
+AIP_PDP=cedar-full
+AIP_CEDAR_POLICIES=/path/to/policies.cedar
+```
+
+Restart. A misconfigured PDP is fatal at startup — the server fails closed rather than silently falling back to a different engine. A policy file that fails to load is rejected with an explicit error.
+
+## 3. Know what Cedar does and does not decide
+
+Cedar decides permit/forbid only. The platform layers its own rules on top, exactly as the built-in engine does, and Cedar never widens them:
+
+- Stored-policy applicability, daily quotas, and stored denied-tools are checked first.
+- A Cedar Deny, or an authorizer error, is a fail-closed Deny.
+- A Cedar Allow for a high-impact tool still steps up to a human approval.
+
+`TestCedarFullParity` proves identical allow/deny/step-up decisions to the built-in engine on the core cases. For the other PDP options (`builtin`, `opa`, `cedar` subset), see [API reference](/reference/api/) and [Architecture](/explanation/architecture/).
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| Server refuses to start after setting `AIP_PDP=cedar-full` | The policy file path is wrong or the document fails to parse — the startup error names the problem; fix the file, don't work around it. |
+| A call is denied that Cedar permits | Check the stored policies and quotas first — they narrow Cedar, by design. |
+| `AIP_PDP=cedar` behaves differently | That is the Cedar-compatible JSON subset, not the full engine. Full Cedar needs `cedar-full` and a `.cedar` file, not JSON. |

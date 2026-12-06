@@ -83,6 +83,13 @@ Full reference: [docs/configuration.md](docs/configuration.md).
 Start at the [docs index](docs/index.md) — every doc, grouped by
 what you are trying to do.
 
+The developer docs also ship as a real docs site built with
+[Cloudflare Nimbus](https://nimbus-docs.com/) and organised by
+[Diátaxis](https://diataxis.fr/) — tutorials, how-to guides,
+reference, and explanation — in [`docs-site/`](docs-site/):
+`cd docs-site && npm install && npm run dev`. Every page ships
+as Markdown, and the site is indexed in `/llms.txt`.
+
 - **[Quickstart](docs/quickstart.md)** — 10 minutes, no prior context.
 - **[First agent](docs/tutorials/first-agent.md)** and
   **[First OAuth grant](docs/tutorials/first-oauth-grant.md)** —

@@ -1,0 +1,42 @@
+---
+title: Set up OIDC and SCIM
+description: Sign users in through Entra, Okta, or Google, and provision/deprovision them automatically with SCIM 2.0.
+sidebar:
+  order: 5
+---
+
+**Goal:** production sign-in (no dev login) plus automatic provisioning.
+
+## 1. OIDC sign-in
+
+Set these on the server and restart:
+
+```sh
+AIP_OIDC_ISSUER=https://login.microsoftonline.com/<tenant>/v2.0   # Entra
+# or https://<domain>.okta.com   (Okta)
+# or https://accounts.google.com (Google)
+AIP_OIDC_CLIENT_ID=<id>
+AIP_OIDC_CLIENT_SECRET=<redacted>
+AIP_OIDC_REDIRECT_URL=https://<your-server>/auth/callback
+```
+
+The redirect URL must match the one registered at the IdP exactly. Users sign in at `GET /auth/login?provider=entra|okta|google|generic` → IdP → `GET /auth/callback`. The server verifies the RS256 ID token against the IdP's JWKS (discovery + PKCE, audience checked).
+
+Set `AIP_DEV_LOGIN=false` on the same deployment — dev login lets anyone sign in as any seeded user with no password.
+
+## 2. SCIM 2.0 provisioning
+
+Set a random bearer token and a tenant, then point your IdP's SCIM client at the server:
+
+```sh
+AIP_SCIM_TOKEN=<random bearer <redacted>
+AIP_SCIM_TENANT_ID=<tenant id>
+```
+
+Endpoints: `/scim/v2/Users` (list/create/get/replace/patch/delete), `/scim/v2/Groups` (backed by Teams), `/scim/v2/ServiceProviderConfig`. Group names map to roles.
+
+**Deprovisioning cascades revocation.** `PATCH active=false` and `DELETE` deprovision — never hard-delete — and revoke all of the user's grants, so a deprovisioned user can never exchange again. Honest limits: filter is `userName eq` only; bulk, ETags, and sort are unsupported (the ServiceProviderConfig says so).
+
+## 3. IdP revocation signals (optional)
+
+Entra, Okta, and Google can push revocation events to `POST /v1/signals/idp/{provider}`. The signed SET (RS256) is verified against the IdP's JWKS; a session-revoked event with a `session_id` revokes that session, other events revoke the user. Configure per profile: `AIP_CAEP_ENTRA_TENANT`, `AIP_CAEP_OKTA_DOMAIN`, `AIP_CAEP_GOOGLE_ENABLED`, plus per-profile issuer/JWKS/audience overrides. An unknown subject is accepted (202) but not applied; an unconfigured provider refuses everything (401). See [Revocation model](/explanation/revocation/).

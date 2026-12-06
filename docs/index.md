@@ -1,5 +1,7 @@
 # Documentation index
 
+> The developer docs also ship as a real docs site — [Cloudflare Nimbus](https://nimbus-docs.com/) + [Diátaxis](https://diataxis.fr/) — in [`docs-site/`](../docs-site/): `cd docs-site && npm install && npm run dev`. Every page ships as Markdown, indexed in `/llms.txt`.
+
 Start at [Quickstart](quickstart.md). Everything else is grouped by
 what you are trying to do.
 

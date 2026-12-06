@@ -1,0 +1,46 @@
+---
+title: Revoke and verify the audit log
+description: Revoke a grant, session, agent, or user — and prove afterwards that the audit chain is intact.
+sidebar:
+  order: 8
+---
+
+**Goal:** immediate, cascading revocation, and a verifiable audit trail.
+
+## 1. Revoke
+
+```sh
+curl -s -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"kind":"grant","id":"<GRANT_ID>","reason":"no longer needed"}' \
+  http://127.0.0.1:8080/v1/revoke
+# → {"revoked":1}
+```
+
+`kind` is `grant`, `session`, `agent`, or `user`. Revocation cascades: revoking a user revokes their grants and sessions; revoking an agent revokes its grants. The next exchange for anything revoked returns `{"error":"exchange_denied","message":"grant_revoked"}` (or the matching reason).
+
+Revoking a grant also revokes the refresh token at the OAuth provider, best-effort and audited per grant. A provider failure never fails the local revoke — local state is what the platform enforces.
+
+Revocation propagates two ways: a signed SSF/CAEP signal is transmitted to configured receivers, and the revocation is recorded in the shared `revocations` table (Postgres), so a revoke on one replica denies on every other even if a signal is missed. See [Revocation model](/explanation/revocation/).
+
+## 2. Check what was revoked
+
+```sh
+curl -s -b cookies.txt http://127.0.0.1:8080/v1/revocations
+curl -s -b cookies.txt "http://127.0.0.1:8080/v1/audit?tenant_id=<TENANT_ID>"
+```
+
+## 3. Verify the audit chain
+
+```sh
+curl -s -b cookies.txt "http://127.0.0.1:8080/v1/audit/verify?tenant_id=<TENANT_ID>"
+# → {"verified":true,"head":"…","count":…,"tenant_id":"<TENANT_ID>"}
+```
+
+A broken chain returns 409 `{"verified":false, ...}` naming the first broken link. Non-admins are forced onto their own tenant.
+
+## 4. Export and retention
+
+- `POST /v1/audit/export-now` re-exports the last N chained events to the configured SIEM sink(s) (`AIP_SIEM_FILE` for JSONL, `AIP_SIEM_WEBHOOK_URL` + token for a webhook). Export is best-effort — a dead sink never blocks a call.
+- `POST /v1/audit/prune` deletes events older than the tenant's retention schedule (default 90 days) and keeps an anchor (hash + seq of the last pruned event) so the remaining chain still verifies. Pruning itself is audited.
+
+**Know the limit:** the hash chain *detects* tampering; it does not *prevent* it. A host with write access can delete the whole log. Export to a SIEM or object-lock store for real tamper-evidence.
