@@ -143,25 +143,7 @@ func CheckQuota(policies []*store.Policy, tenantID, teamID string, teamCalls, te
 
 // Evaluate returns allow/deny/step_up for one call.
 func Evaluate(policies []*store.Policy, req Request) Result {
-	var applicable []*store.Policy
-	for _, p := range policies {
-		if !p.Enabled {
-			continue
-		}
-		if p.TenantID != "" && p.TenantID != req.TenantID {
-			continue
-		}
-		// v1.0 per-team policy: a policy scoped to a team applies
-		// only to calls from that team. Tenant policies (TeamID
-		// empty) apply to every team.
-		if p.TeamID != "" && p.TeamID != req.TeamID {
-			continue
-		}
-		if p.AgentID != "" && p.AgentID != req.AgentID {
-			continue
-		}
-		applicable = append(applicable, p)
-	}
+	applicable := applicablePolicies(policies, req)
 	if len(applicable) == 0 {
 		return Result{Deny, "no policy applies to this agent/tenant (fail closed)"}
 	}

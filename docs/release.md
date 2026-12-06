@@ -9,7 +9,7 @@ and README carry the same version; keep them in sync (CI asserts
 the OpenAPI version parses, but the cross-file match is a
 release-checklist item, not automated yet).
 
-Current: **1.4.0**.
+Current: **1.5.0**.
 
 ## CHANGELOG
 

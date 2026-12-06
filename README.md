@@ -1,10 +1,37 @@
 # Agentic Identity Platform
 
-> **v1.4.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
+> **v1.5.0.** Self-hosted, provider-agnostic agentic identity security: workload identity, human delegation, a credential broker, per-call policy and a gateway that injects credentials — so a rogue agent never holds a long-lived secret.
 
-Apache 2.0 · Go (stdlib only) · No Kubernetes required · Runs on a laptop or in BYOC.
+Apache 2.0 · Go (free Apache-2.0/BSD dependencies only) · No Kubernetes required · Runs on a laptop or in BYOC.
 
 Based on the architecture spec in `docs/architecture.md` (v1.3, 37 pages): seven layers, one contract per layer, pluggable sandbox runtimes.
+
+## What works in v1.5 (new since v1.4)
+
+- **Full Cedar engine option** — `AIP_PDP=cedar-full` runs the
+  real Cedar authorizer (`cedar-policy/cedar-go` v1.8.0,
+  Apache-2.0) over Cedar language policies
+  (`AIP_CEDAR_POLICIES` points at a `.cedar` file; see
+  `examples/cedar/policies.cedar`). Permit/forbid, `when`
+  conditions on entity attributes and context, forbid-wins.
+  Stored-policy applicability, quotas, and denied-tools still
+  apply first, and a Cedar Allow for a high-impact tool still
+  steps up. Parity with the built-in engine is proven by
+  `TestCedarFullParity`. See `docs/pdp.md`.
+- **Replica-kill live test + Helm Postgres wiring** —
+  `TestReplicaKillTwoBinaries` runs two real server binaries
+  against one Postgres: SIGKILL one replica, the other keeps
+  serving, the audit chain still verifies, and a revocation
+  made on the survivor is honoured after the killed replica
+  restarts. The Helm chart now actually wires `DATABASE_URL`
+  (`database.url` for dev/kind, `database.existingSecret` for
+  production) — before v1.5 the chart never set it, so two
+  replicas would each have run the in-memory store. A live
+  Kubernetes test is still blocked in this VM (no container can
+  start — runc `setns: operation not permitted`, even
+  `--privileged`); `scripts/k8s/install-kind.sh` is the
+  runnable kind test for a machine with working Docker. See
+  `docs/ha.md`.
 
 ## What works in v1.4 (new since v1.0)
 

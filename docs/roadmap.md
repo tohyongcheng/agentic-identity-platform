@@ -327,3 +327,27 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
 
 - Live multi-replica Kubernetes test (kill one pod, verify chain).
 - Full Cedar engine option.
+
+## v1.5 — done 2026-12-06
+
+- Full Cedar engine option (`AIP_PDP=cedar-full`, cedar-go
+  v1.8.0, Apache-2.0): real Cedar language policies, request
+  mapping Agent/Action/Resource + context, stored-policy layers
+  still apply first, high-impact Allow becomes step-up.
+  `TestCedarFullParity` proves identical decisions to builtin
+  on the core cases; example document in
+  `examples/cedar/policies.cedar`. See `docs/pdp.md`.
+- Replica-kill live test (`TestReplicaKillTwoBinaries`): two
+  real server binaries, one Postgres — SIGKILL one replica,
+  survivor keeps serving, audit chain verifies, revocation on
+  the survivor is honoured after restart.
+- Helm chart now wires `DATABASE_URL` (`database.url` /
+  `database.existingSecret`); before v1.5 the chart never set
+  it, so two replicas would each have run the in-memory store.
+  `helm lint` + `helm template` (defaults, ingress, TLS) pass.
+- Live Kubernetes test still blocked in this VM: no container
+  can start (runc `setns: operation not permitted`, even
+  `--privileged` / `seccomp=unconfined`); kind/k3s hit the same
+  wall. `scripts/k8s/install-kind.sh` is the runnable kind test
+  for a machine with working Docker. See `docs/ha.md`.
+- Version 1.5.0 in code, OpenAPI, Helm, README, CHANGELOG.

@@ -202,7 +202,8 @@ func (c *CedarPDP) Evaluate(_ []*store.Policy, req Request) Result {
 }
 
 // PDPFor selects a PDP by name: "builtin" (default), "opa" (needs
-// url), "cedar" (needs policy JSON). Unknown names are an error —
+// url), "cedar" (needs policy JSON), "cedar-full" (needs a Cedar
+// language .cedar document). Unknown names are an error —
 // the caller must fail closed, never silently fall back to builtin
 // in a way that hides a misconfiguration.
 func PDPFor(name, opaURL string, cedarPolicies []byte) (PDP, error) {
@@ -219,7 +220,12 @@ func PDPFor(name, opaURL string, cedarPolicies []byte) (PDP, error) {
 			return nil, fmt.Errorf("cedar PDP selected but no policies were provided (AIP_CEDAR_POLICIES)")
 		}
 		return LoadCedarPolicies(cedarPolicies)
+	case "cedar-full":
+		if len(cedarPolicies) == 0 {
+			return nil, fmt.Errorf("cedar-full PDP selected but no policies were provided (AIP_CEDAR_POLICIES must point at a .cedar file)")
+		}
+		return LoadCedarFullPolicies(cedarPolicies)
 	default:
-		return nil, fmt.Errorf("unknown PDP %q (builtin|opa|cedar)", name)
+		return nil, fmt.Errorf("unknown PDP %q (builtin|opa|cedar|cedar-full)", name)
 	}
 }

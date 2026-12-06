@@ -2,7 +2,7 @@
 
 The built-in rule engine stays the default. The PDP is the seam
 for swapping it, selected by `AIP_PDP` (`builtin` | `opa` |
-`cedar`). A misconfigured PDP is fatal at startup — the server
+`cedar` | `cedar-full`). A misconfigured PDP is fatal at startup — the server
 fails closed rather than silently falling back to a different
 engine.
 
@@ -60,8 +60,51 @@ time with an explicit error, never silently ignored.
 ```
 
 For full Cedar, use the Cedar libraries (Rust/Go) as a PDP
-implementation behind the same `policy.PDP` interface — that is a
-documented next step, not a claim made here.
+implementation behind the same `policy.PDP` interface — that is
+what `cedar-full` (v1.5, below) does.
+
+## cedar-full — full Cedar engine (v1.5)
+
+`AIP_PDP=cedar-full`, `AIP_CEDAR_POLICIES=/path/to/policies.cedar`
+(a Cedar language document, not JSON).
+
+Built on the free open-source `cedar-policy/cedar-go` library
+(Apache-2.0, v1.8.0 — the newest version compatible with the
+repo's Go 1.24 toolchain; v1.9.x needs Go 1.26). The real Cedar
+authorizer decides: `permit`/`forbid`, `when`/`unless`
+conditions, entity attributes, and context. See
+`examples/cedar/policies.cedar` for a working document.
+
+Request mapping:
+
+| Cedar | Value |
+|---|---|
+| principal | `Agent::"<agentID>"`, attributes `tenant`, `team`, `session` |
+| action | `Action::"<tool>"`, attribute `name` |
+| resource | `Resource::"<destination>"` (or `Resource::"none"`), attribute `host` |
+| context | `{callCount, callsToday, tenantCallsToday, grant}` |
+
+Cedar has no step-up concept, so the platform layers its own
+rules on top of the Cedar decision, exactly as the built-in
+engine does:
+1. Stored-policy applicability (enabled, tenant, team, agent),
+   daily quotas, and stored denied-tools are checked first —
+   Cedar never widens a stored policy.
+2. A Cedar Deny (or an authorizer error) is a Deny, fail closed.
+3. A Cedar Allow for a tool the stored policies list as
+   high-impact becomes `step_up` (human approval) instead of
+   Allow — so a policy must *permit* `email.send` for the
+   step-up layer to see it; permitting it does not let it
+   execute without approval.
+
+`TestCedarFullParity` proves the point: a Cedar policy set that
+mirrors a stored policy gives identical allow/deny/step-up
+decisions to the built-in engine on the core cases (allowed
+fetch, bad host, high-impact step-up, session budget, unlisted
+tool, no applicable policy). `TestCedarFullAttributeCondition`
+proves Cedar conditions can narrow *beyond* the built-in
+engine (a permit gated on `principal.tenant == "tnt"` denies
+a tenant the stored policy would allow).
 
 ## Choosing
 
@@ -71,3 +114,8 @@ documented next step, not a claim made here.
   and reviewed separately from the platform.
 - Use `cedar` when you want Cedar-shaped policies without running
   an OPA server, and stay inside the documented subset.
+- Use `cedar-full` when you want the real Cedar language —
+  conditions on attributes and context, `forbid` policies that
+  compose with permits — without running an OPA server. It is
+  the same `policy.PDP` interface, so enforcement points do not
+  change.

@@ -6,8 +6,16 @@
 replicaCount: 2
 image:
   repository: ghcr.io/tohyongcheng/agentic-identity-platform
-  tag: "1.4.0"
+  tag: "1.5.0"
   pullPolicy: IfNotPresent
+database:
+  # Shared Postgres DSN (v1.5). Required for multi-replica HA — see
+  # the Deployment comment and docs/ha.md. Plain value for dev/kind
+  # only; production must use database.existingSecret instead.
+  url: ""
+  # Name of a Secret holding a DATABASE_URL key. Takes precedence
+  # over database.url when set.
+  existingSecret: ""
 service:
   type: ClusterIP
   port: 8080
@@ -54,5 +62,3 @@ tls:
   # Requires a Secret with tls.crt / tls.key (see docs/tls.md).
   enabled: false
   secretName: ""
-postgres:
-  enabled: true
