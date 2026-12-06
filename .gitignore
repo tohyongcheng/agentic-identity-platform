@@ -5,6 +5,7 @@
 .env
 .env.*
 !/.env.example
+docker-compose.override.yml
 *.key
 *.pem
 master.key.enc

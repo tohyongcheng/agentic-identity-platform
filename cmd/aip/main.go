@@ -152,6 +152,12 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
+		// Health must fail loudly on any non-200: docker-compose.yml
+		// uses `aip health` as the api service's healthcheck, and a
+		// healthcheck that exits 0 on a 500 is no healthcheck at all.
+		if status != http.StatusOK {
+			return fmt.Errorf("health check failed: HTTP %d\n%s", status, body)
+		}
 		return printJSON(status, body)
 	case "exchange":
 		return cmdExchange(c, args[1:])

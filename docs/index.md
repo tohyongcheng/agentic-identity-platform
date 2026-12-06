@@ -18,6 +18,7 @@ what you are trying to do.
 |---|---|
 | [Configuration](configuration.md) | Complete env-var reference, checked against `cmd/server/main.go`. |
 | [Deployment](deployment.md) | Laptop, Docker Compose, server/BYOC, Helm. |
+| [Deploying with Docker Compose](deployment-compose.md) | Self-serve Compose guide: published image, Postgres + Jaeger, optional Redis, production checklist. |
 | [Deploying on Railway](deployment-railway.md) | Public demo on Railway's free plan (demo only). |
 | [Laptop / local mode](laptop.md) | Single binary on a developer laptop; threat model and key storage. |
 | [Postgres](postgres.md) | Postgres store, migrations, live conformance. |

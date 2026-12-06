@@ -3,25 +3,24 @@
 You can go from nothing to a working Agentic Identity Platform in about
 ten minutes. This page is the whole path: start the server, log in,
 exchange a grant for a short-lived token, make a gateway call, and verify
-the audit chain. Everything here was run against the real v1.4.0 server
+the audit chain. Everything here was run against the real v1.5.0 server
 binary; the exact responses are shown.
 
 **Pick your install first** (details in [README](../README.md#install-options)):
 
 | Path | Command | Best for |
 |---|---|---|
-| Docker image | `docker run -p 8080:8080 ghcr.io/tohyongcheng/agentic-identity-platform:1.4.0` | Trying it with no Go toolchain |
-| Docker Compose | `docker compose up --build` | Laptop or single server, with Postgres + Jaeger |
+| Docker image | `docker run -p 8080:8080 ghcr.io/tohyongcheng/agentic-identity-platform:1.5.0` | Trying it with no Go toolchain |
+| Docker Compose | `docker compose up` | Laptop or single server, with Postgres + Jaeger — see [Deploying with Docker Compose](deployment-compose.md) |
 | Laptop binary | `go build -o /tmp/aip-server ./cmd/server` then run it (below) | No Docker at all |
 | Helm | `helm install aip deploy/helm/agentic-identity-platform` | Kubernetes / BYOC |
 | Hosted demo | https://agentic-identity-platform-production.up.railway.app | Looking, not running — demo only, see below |
 
-The image `ghcr.io/tohyongcheng/agentic-identity-platform:1.4.0` is
-published by the GitHub Actions release workflow when the `v1.4.0` tag
+The image `ghcr.io/tohyongcheng/agentic-identity-platform:1.5.0` is
+published by the GitHub Actions release workflow when the `v1.5.0` tag
 is pushed (multi-arch amd64/arm64, cosign-signed, SBOM + SLSA
 provenance on the [Releases](https://github.com/tohyongcheng/agentic-identity-platform/releases)
-page). If the tag has not been published yet, use Docker Compose or the
-laptop binary — both are in this repo and need no registry.
+page).
 
 > **Demo warning.** The Railway demo and every command below that uses
 > `AIP_DEV_LOGIN=true` are for evaluation only. Dev login lets anyone
@@ -48,8 +47,8 @@ AIP_DATA_DIR=/tmp/aip-data AIP_DEV_LOGIN=true \
 Or with Docker Compose (Postgres + Jaeger included):
 
 ```sh
-docker compose up --build
-# http://localhost:8080/ui
+docker compose up
+# http://localhost:8080/ui — full guide: docs/deployment-compose.md
 ```
 
 Or with the published image:
@@ -57,7 +56,7 @@ Or with the published image:
 ```sh
 docker run -p 8080:8080 \
   -e AIP_MODE=server -e AIP_DEV_LOGIN=true \
-  ghcr.io/tohyongcheng/agentic-identity-platform:1.4.0
+  ghcr.io/tohyongcheng/agentic-identity-platform:1.5.0
 ```
 
 ## Step 2 — check it is up
@@ -66,10 +65,10 @@ docker run -p 8080:8080 \
 curl -s http://127.0.0.1:8080/healthz
 ```
 
-Expected (version is `1.4.0` on main):
+Expected (version is `1.5.0` on main):
 
 ```json
-{"mode":"local","status":"ok","version":"1.4.0", ...}
+{"mode":"local","status":"ok","version":"1.5.0", ...}
 ```
 
 Open http://127.0.0.1:8080/ui in a browser — click **Dev login** and log

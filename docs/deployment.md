@@ -13,15 +13,21 @@ by the server, Postgres optional.
 
 ## Docker Compose (laptop or single server)
 
+Full self-serve guide: [Deploying with Docker Compose](deployment-compose.md).
+
 ```sh
-docker compose up --build
+docker compose up
 # http://localhost:8080/ui
 ```
 
-Set `AIP_MASTER_KEY` (64 hex chars), `AIP_SESSION_SECRET`, and
-`AIP_DEV_LOGIN=false` + OIDC env for any shared deployment. Postgres in
-the compose file is the server-mode store (`DATABASE_URL` set); without
-it the server uses the local file store (see `docs/postgres.md`).
+The default service runs the published image
+(`ghcr.io/tohyongcheng/agentic-identity-platform:1.5.0`); `docker
+compose up --build` builds from source instead, and `--profile redis`
+adds Redis for the shared rate limiter. Set `AIP_MASTER_KEY` (64 hex
+chars), `AIP_SESSION_SECRET`, and `AIP_DEV_LOGIN=false` + OIDC env for
+any shared deployment. Postgres in the compose file is the server-mode
+store (`DATABASE_URL` set); without it the server uses the local file
+store (see `docs/postgres.md`).
 
 ### Compose test record (v0.5, 2026-12-05)
 
@@ -64,13 +70,8 @@ it the server uses the local file store (see `docs/postgres.md`).
 `deploy/helm/agentic-identity-platform/` — Chart.yaml, values and
 templates (Deployment with 2 replicas, PDB, liveness/readiness
 probes, resource limits, pod anti-affinity, Service, Ingress).
-`helm lint` + `helm template` pass in CI. **Known gap on main:**
-the chart does not wire `DATABASE_URL` into the Deployment — the
-values comment claims it is injected, but no env var is set, so
-replicas would each run the file store and none of the shared-state
-guarantees would hold. Until that is fixed on main, set
-`DATABASE_URL` yourself via the chart's `env` values or an existing
-Secret holding a `DATABASE_URL` key. (The fix exists on the unmerged
-`v1.5-k8s-cedar` branch: `database.url` for dev/kind and
-`database.existingSecret` for production.) `AIP_MASTER_KEY` must
-come from a KMS-backed Secret, never from values.
+`helm lint` + `helm template` pass in CI. Since v1.5 the chart wires
+`DATABASE_URL` (`database.url` for dev/kind,
+`database.existingSecret` for production, a Secret holding a
+`DATABASE_URL` key). `AIP_MASTER_KEY` must come from a KMS-backed
+Secret, never from values.
