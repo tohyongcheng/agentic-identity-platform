@@ -29,6 +29,12 @@ NORTHFLANK_EGRESS_PROXY_URL=https://egress.internal.example:8443
 NORTHFLANK_API_TOKEN=<from env only, never committed>
 ```
 
+Deploying the broker itself on Northflank (the Omnigent slice):
+`deploy/northflank/README.md` — `aip` service + Postgres addon +
+per-session `token-socket` service, secret groups, GitHub OAuth
+app steps. The full slice (socket protocol, GitHub flow, Omnigent
+config, what is still untested) is `docs/omnigent-slice.md`.
+
 ## Verify before claiming conformance
 
 1. Northflank egress cannot be bypassed from the sandbox.

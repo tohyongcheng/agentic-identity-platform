@@ -351,3 +351,20 @@ user views), local + Northflank adapters, laptop mode, tests, CI, SBOM.
   wall. `scripts/k8s/install-kind.sh` is the runnable kind test
   for a machine with working Docker. See `docs/ha.md`.
 - Version 1.5.0 in code, OpenAPI, Helm, README, CHANGELOG.
+
+## Omnigent slice — in progress (branch `integration-omnigent-slice`)
+
+- `token-socket` binary (`cmd/token-socket`,
+  `internal/tokensocket/`): serves one grant's exchange tokens at
+  `GET /token` on a per-session Unix socket in Omnigent's
+  credential-broker protocol; never serves stale, 503 on mint
+  failure. Shipped in the Docker image (`/app/token-socket`).
+- Northflank deploy guide (`deploy/northflank/README.md`): `aip`
+  service + Postgres addon + per-session `token-socket` service,
+  secret groups, GitHub OAuth app steps. No live Northflank run
+  yet — first real deploy is the test of the guide.
+- GitHub end-to-end proven in-VM with the real provider code
+  against a local token endpoint (`TestOmnigentSliceGitHubEndToEnd`,
+  `TestOmnigentSliceTokenRefresh`); harness gains 3 checks (47
+  total). No live GitHub OAuth app and no live Omnigent session
+  yet — see `docs/omnigent-slice.md` §7–§9.
