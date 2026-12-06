@@ -67,8 +67,8 @@ gateway call, a step-up, a revoke, and audit verification — is in
 
 | Option | Command | Notes |
 |---|---|---|
-| **Docker image** | `docker run -p 8080:8080 ghcr.io/tohyongcheng/agentic-identity-platform:1.4.0` | Published by the release workflow on tag push (multi-arch, cosign-signed). See [Releases](https://github.com/tohyongcheng/agentic-identity-platform/releases). |
-| **Docker Compose** | `docker compose up --build` | Laptop or single server; Postgres + Jaeger included. |
+| **Docker image** | `docker run -p 8080:8080 ghcr.io/tohyongcheng/agentic-identity-platform:1.5.0` | Published by the release workflow on tag push (multi-arch, cosign-signed). See [Releases](https://github.com/tohyongcheng/agentic-identity-platform/releases). |
+| **Docker Compose** | `docker compose up` | Laptop or single server; Postgres + Jaeger included, optional Redis. See [Deploying with Docker Compose](docs/deployment-compose.md). |
 | **Helm** | `helm install aip deploy/helm/agentic-identity-platform` | Kubernetes / BYOC, 2 replicas, PDB, probes. See [Deployment](docs/deployment.md). |
 | **Laptop binary** | `go build -o /tmp/aipd ./cmd/aipd && /tmp/aipd serve --addr 127.0.0.1:8080` | Single binary, localhost only. See [Laptop](docs/laptop.md). |
 | **Railway demo** | https://agentic-identity-platform-production.up.railway.app | **Demo only** — dev login, no Postgres, ephemeral data. See [Railway](docs/deployment-railway.md). |
