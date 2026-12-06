@@ -1,0 +1,46 @@
+---
+title: Architecture
+description: Seven layers, one contract per layer — and why each layer is independently adoptable.
+sidebar:
+  order: 1
+---
+
+The full specification is the 37-page Architecture Specification v1.3 (PDF) in `spec/`. This page is the short, code-accurate summary for implementers — and the reasoning behind it.
+
+## Seven layers, one contract per layer
+
+1. **Workload identity** — a SPIFFE ID per agent and per session (`spiffe://<tenant>/agents/<name>/session/<id>`). SPIRE attestation (X.509 SVIDs from the Workload API) proves the workload is what it claims to be, before the broker talks to it.
+2. **Human delegation** — grants: a named permission set from a specific user to a specific agent, for specific services, with an expiry and a revocation handle. Effective permission is the intersection of user authority and agent capability. Sub-agents narrow only; max delegation depth 3 by default, configurable per tenant (1–10).
+3. **Credential vault + broker** — two stores: a user OAuth broker (Zalando-style) and a machine secrets vault (Infisical/OpenBao-style). `POST /v1/exchange` (RFC 8693-style), `POST /v1/mint`, `POST /v1/revoke`. Refresh tokens never leave the broker; the gateway is the only caller.
+4. **Policy + gateway** — a per-call PDP (allow/deny/step-up) and a gateway PEP that injects the token for an allowed destination only and redacts it from the response.
+5. **Sandbox runtime** — a pluggable adapter (`internal/adapters`): local, Docker, Northflank, E2B, Daytona, Modal, Vercel, Cloudflare, Microsandbox.
+6. **Audit + revocation** — a signed, hash-chained, append-only audit log (verifiable per tenant) and cascading revocation per grant/session/agent/user, propagated by signed SSF/CAEP signals.
+7. **Enterprise control plane** — multi-tenancy with teams, RBAC, one control plane / many data planes (BYOC), KMS per tenant.
+
+## Why seven layers, not one service
+
+Each layer is independently adoptable behind its contract. Use the Northflank egress proxy as the gateway's egress transport, keep your own vault or IdP, add sandbox providers via the adapter contract — no redesign. If adding a provider requires changing identity, delegation, policy language, or the audit schema, it is a redesign, not an adapter. That test is the point of the layering: it tells you whether a change is safe.
+
+## Why placeholder-only
+
+The single most consequential decision in the whole design: **the agent never holds a real secret.** It sees a placeholder (`oa_cred_…`); the gateway injects the real token on egress, only for an allowed destination, and redacts it from the response.
+
+The alternative — handing the agent a scoped, short-lived token directly — looks simpler, and it is what most agent frameworks do. It fails the moment the agent is compromised, curious, or simply logging verbosely: the token is in the agent's context, in its logs, in its tool-call history, and it can be exfiltrated with a single HTTP request to an attacker-controlled host. A placeholder has nothing to steal. The token exists only in the gateway's memory for the duration of one call, bound to one method, one URL, and one token hash (DPoP), and it is scrubbed from the response before the agent ever sees it.
+
+The cost is real: the gateway must be in the egress path for every call, and the agent cannot call a service the gateway does not know about. That cost is accepted deliberately — it is the enforcement point, and enforcement that can be bypassed is not enforcement.
+
+## Why the broker is the only vault reader
+
+Refresh tokens and machine secrets live in the vault; the broker is the only component that ever reads it. The agent, the sandbox, and the gateway never do — the gateway receives only the credential minted for one call. This makes the blast radius of a compromise legible: a compromised agent gets a placeholder; a compromised gateway gets one call's token; only a compromised broker gets the vault. It also makes rotation and revocation single points of control: rotate in the broker and every downstream consumer sees the new credential on its next call, with no agent restart.
+
+## Why conjunctive policy
+
+Policies compose conjunctively: **every** applicable policy must allow a call. A team policy can only narrow a tenant policy, never widen it. The alternative — first-match or most-permissive-wins — would let a team admin widen what a tenant admin denied, which inverts the authority hierarchy. Conjunctive composition is the only rule under which "the tenant admin said no" is always final. It surprises people the first time a second policy vetoes a call the first policy allowed; that surprise is the rule working as intended.
+
+## Why a hash-chained audit log
+
+Every audit record carries a per-tenant SHA-256 chain link (`Seq`, `PrevHash`, `Hash` over a canonical encoding). The chain makes silent tampering detectable: modify, drop, or reorder an event and `GET /v1/audit/verify` names the first broken link. It does not *prevent* tampering — a host with write access can delete the whole log — which is why export to a SIEM or object-lock store is part of the design, not an afterthought. Detection plus export is the honest guarantee; claiming prevention from a log on the same host would be a lie.
+
+## Modularity and the free-software rule
+
+Every security control — audit, rotation, dynamic secrets, RBAC, revocation, HA — is in the free open-source release. There is no enterprise tier holding a control hostage. That is a design constraint, not a pricing choice: a platform whose security depends on a licence you might not renew is not a security platform. Backends are free and open source (Infisical MIT core, OpenBao, OPA, Cedar) or a cloud service's normal per-call API with no platform licence.

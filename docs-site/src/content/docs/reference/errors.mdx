@@ -1,0 +1,32 @@
+---
+title: Error codes
+description: Every error code, its HTTP status, and what it means.
+sidebar:
+  order: 4
+---
+
+Every error is `{"error": "<code>", "message": "<human text>"}` with an HTTP status.
+
+| Status | `error` | Meaning |
+|---|---|---|
+| 400 | `bad_request` | Malformed body, missing required field (`agent_id required`). |
+| 401 | `unauthenticated` | No (or expired) session. |
+| 403 | `forbidden` | Role not permitted for this operation. |
+| 403 | `exchange_denied` | Broker refused: `grant_revoked`, `audience_not_granted`, `session_revoked`, `user_deprovisioned`, `attestation_failed`, `oauth provider <name> not configured`. |
+| 403 | `policy_denied` | PDP refused: `destination not in policy allow-list`, `tool not in policy allow-list`. |
+| 403 | `description_mismatch` / `description_required` / `tool_revoked` | Tool registry hash check failed — the description + schema the agent acted on did not match the registered SHA-256 hash. |
+| 404 | — | Not found, or cross-tenant (deliberately indistinguishable — the server does not confirm the other tenant's objects exist). |
+| 409 | `verified:false` | Audit chain broken — `GET /v1/audit/verify` names the first broken link. Also duplicate tool name on register. |
+| 409 | `approval_already_consumed` / already decided | Approvals: 409 already decided, 410 expired. |
+| 410 | — | Expired approval; revoked agent card. |
+| 429 | `rate_limit` | Token-bucket breach; response carries `Retry-After`. |
+| 501 | — | Not configured (no attestor, no peer token, SCIM not configured). |
+| 502 | `attestation_failed` / adapter not configured | Upstream/adapter failure. |
+
+## Step-up is not an error
+
+A high-impact call returns **HTTP 202** `{"step_up_required":true,"approval_id":"apr_…","reason":"…"}`. Approve it, then retry the original call with `"approval_id":"apr_…"`. The approval is consumed on first use — a second resume is refused with `approval_already_consumed`.
+
+## Cross-tenant reads are 404, not 403
+
+By design. A 403 would confirm the object exists in another tenant; a 404 does not.

@@ -1,0 +1,45 @@
+---
+title: HA and shared state
+description: What lives in Postgres, why the advisory lock and the lock-first quota reserve exist, and what a replica kill proves.
+sidebar:
+  order: 5
+---
+
+## What "HA" means here
+
+The platform is stateless except for structures that live in Postgres whenever `DATABASE_URL` is set. That is the whole HA story:
+
+| State | Where it lives | Multi-replica behaviour |
+|---|---|---|
+| Tenants, teams, grants, policies, sessions, audit | Postgres | Shared, durable. |
+| Audit chain appends | Postgres, per-tenant advisory lock, chain head read inside the tx | Serialised per tenant. |
+| Idempotency store (exchange/mint replay) | Postgres (`idempotency_keys`), 24h TTL, 10,000-row cap | Shared — a retry on another replica replays byte-identically. |
+| Daily quota counters | Postgres (`quota_counts`, atomic reserve), reset UTC midnight | Shared — ceilings are exact, not replicas × cap. |
+| Tool registry + Agent Cards | Postgres (`registry_tools`, `registry_cards`) | Shared — tools and cards survive a restart; card revocations are durable. |
+| SSF replay store + signal outbox | Postgres (`signal_replay`, `signal_outbox`) | Shared — a `jti` seen by one replica is deduped by all; a down receiver is retried from the outbox by any replica. |
+| Rate-limit buckets | Postgres (`rate_limit_buckets`) or Redis | Shared — one ceiling across replicas. |
+| Revocation records | Postgres (`revocations`) | Shared — a revoke on one replica denies on every other. |
+| Per-team DEKs (wrapped) | Postgres `dek_keys` | Shared — any replica decrypts a token sealed by another; a wrong-master replica fails closed. |
+| OTEL spans/metrics | OTEL exporter | Per replica, as usual. |
+
+Without Postgres (local mode) all of this is in-memory, per process. That is the correct behaviour for a laptop — and the wrong behaviour for a team server, which is why server mode without `DATABASE_URL` is a configuration error in spirit, if not in code.
+
+## Why an advisory lock for the audit chain
+
+`PostgresStore.AuditAppendErr` opens a transaction, takes `pg_advisory_xact_lock(hashtext(tenant_id))`, and **reads the chain head and the retention anchor inside that transaction** before inserting the audit row, then commits. The lock is transaction-scoped, so it is released at COMMIT and never blocks other tenants. Two replicas can never interleave one tenant's hash chain; a lock failure aborts before the INSERT, so a failed append never leaves a half-written chain link.
+
+The head-read-inside-the-transaction matters: an earlier version took the lock but read the head through the pool, so the lock serialised appends but the read was not part of the transaction. That is the kind of bug that only shows up under concurrency, and it was caught by test, not by an incident.
+
+Verified live: two stores, 20 concurrent appends, all 20 landed exactly once.
+
+## Why the quota reserve is lock-first, not a single statement
+
+The daily quota is reserved in the store immediately before the broker mints, so the ceiling is exact across replicas. The implementation is a short transaction, lock-first: `BeginTx` → advisory lock on the tenant → read both counters inside the transaction → conditionally upsert both, or roll back when a cap refuses → commit.
+
+A single-statement CTE reserve **cannot** atomically gate two counters — that was the first implementation, and live tests caught it: the `ON CONFLICT DO UPDATE ... WHERE` re-check only sees its own row, so under 40-way racing with teamCap=100 / tenantCap=10 the team counter over-counted to 12–13 while the tenant counter stayed at 10 (3 of 5 runs failed). The single-statement form is kept only as a fallback for queriers without transactions; the transaction form is authoritative whenever `BeginTx` is available. Verified live: 40 racers, cap 10 → exactly 10 succeed, 5/5 fresh-DB runs.
+
+## What a replica kill proves
+
+`TestReplicaKillTwoBinaries` runs two real server binaries against one Postgres: exchange works on replica A, A is SIGKILLed, exchange still works on replica B, `/v1/audit/verify` still reports `verified:true`, and a grant revoked on B is denied by A after A restarts. It passes live in 4.8s.
+
+A live multi-replica Kubernetes test is still blocked in the dev VM (no container can start there — `runc setns`, even `--privileged`); `scripts/k8s/install-kind.sh` is the runnable kind test for a machine with working Docker. The two-binary test is the honest substitute: it proves the shared-state paths, not the Kubernetes deployment itself, and the docs say so.

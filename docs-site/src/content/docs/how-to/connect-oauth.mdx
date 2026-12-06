@@ -1,0 +1,61 @@
+---
+title: Connect GitHub, Google, or Slack OAuth
+description: Register a real OAuth provider so exchanges mint real tokens instead of demo tokens.
+sidebar:
+  order: 4
+---
+
+**Goal:** a real provider (GitHub, Google, or Slack) registered with the broker, so an exchange for that provider's audience mints a real token.
+
+**You need:** a running server and an OAuth app at the provider. No code changes.
+
+## 1. Create the OAuth app
+
+| Provider | Where | Callback URL (must match `AIP_OAUTH_REDIRECT_URL` exactly) |
+|---|---|---|
+| GitHub | Settings → Developer settings → OAuth Apps | `http://localhost:8080/auth/oauth/callback` (or your server's URL) |
+| Google | Google Cloud Console → APIs & Services → Credentials → OAuth client | Same shape; Google needs `access_type=offline` + `prompt=consent` (the platform requests both) so a refresh token is issued — Google only returns one on first consent. |
+| Slack | api.slack.com/apps | Same shape. |
+
+Note the Client ID and generate a Client Secret.
+
+## 2. Configure the server
+
+```sh
+AIP_OAUTH_REDIRECT_URL=http://localhost:8080/auth/oauth/callback
+AIP_GITHUB_CLIENT_ID=<id>
+AIP_GITHUB_CLIENT_SECRET=<redacted>
+# same pattern: AIP_GOOGLE_CLIENT_ID / AIP_GOOGLE_CLIENT_SECRET,
+# AIP_SLACK_CLIENT_ID / AIP_SLACK_CLIENT_SECRET
+```
+
+Restart the server. A provider is registered only when both its ID and secret are set. If they are missing, exchange fails loudly with `oauth provider <name> not configured` — the demo provider is never silently substituted for a real provider's audience.
+
+## 3. Connect a user account
+
+Logged in, open in a browser:
+
+```text
+GET /auth/connect?provider=github
+```
+
+The server redirects to the provider with PKCE S256; state and code verifier live in HttpOnly cookies, never in a URL. After authorisation the provider redirects to `/auth/oauth/callback`, the server exchanges the code for a refresh token and encrypts it into a `Connection` immediately. **The refresh token is never returned to the client or to an agent.** Re-authorising rotates it in place.
+
+Check the connection (metadata only — no token is shown):
+
+```sh
+curl -s -b cookies.txt http://127.0.0.1:8080/v1/connections
+```
+
+## 4. Use it
+
+Create a grant whose `services` include the provider's audience, then exchange with that `audience`. Audience routing: `api.github.com` / `*.github.com` → GitHub, `*.googleapis.com` / `gmail` → Google, `slack.com` → Slack. A full worked example is [First OAuth grant](/tutorials/first-oauth-grant/).
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `oauth provider github not configured` | ID/secret not both set, or the server was not restarted after setting them. |
+| Callback fails with a state error | `AIP_OAUTH_REDIRECT_URL` does not exactly match the callback registered at the provider, or cookies were blocked. |
+| Exchange returns a `demo_at_…` token | The audience did not map to a real provider — check the grant's `services` and the audience you passed. |
+| Google gives no refresh token | Google only returns one on first consent — revoke the app's access in Google and reconnect. |

@@ -1,0 +1,45 @@
+---
+title: Agentic Identity Platform
+description: Self-hosted, provider-agnostic agentic identity security — workload identity, human delegation, a credential broker, per-call policy, and a gateway that injects credentials, so a rogue agent never holds a long-lived secret.
+sidebar:
+  order: 0
+---
+
+Agents need credentials to do useful work, and giving them long-lived secrets is how those secrets leak. This platform sits between your agents and everything they touch: the agent sees a placeholder, the gateway injects the real token on egress for an allowed destination only, and every decision is audited in a hash-chained log.
+
+Version **1.5.0**. Apache 2.0, free and open source — no paid tier for any security control. Go, stdlib-first. Runs on a laptop, with Docker Compose, on Kubernetes, or on Railway.
+
+## How these docs are organised
+
+These docs follow [Diátaxis](https://diataxis.fr/): four kinds of page, one for each way you use documentation.
+
+| Kind | What it does | Start here if you… |
+|---|---|---|
+| **Tutorials** | Teach by doing — a lesson that works end to end | Are new and want a first success |
+| **How-to guides** | Solve one specific problem, assuming you can already run the platform | Know what you want to achieve |
+| **Reference** | State facts while you work — describe, don't instruct | Need an endpoint, an env var, an error code |
+| **Explanation** | Discuss why — the design, the tradeoffs, the reasoning | Want to understand a decision before you trust it |
+
+## Get started in 10 minutes
+
+```sh
+docker run -p 8080:8080 ghcr.io/tohyongcheng/agentic-identity-platform:1.5.0
+# or: docker compose up   (Postgres + Jaeger included)
+# or: go build -o /tmp/aip-server ./cmd/server && /tmp/aip-server --mode=local --addr=127.0.0.1:8080
+```
+
+Then follow [First run](/tutorials/first-run/): log in, exchange a grant for a 5-minute token, make a gateway call, watch a high-impact call step up to a human, revoke, and verify the audit chain.
+
+## Three things people come here to do
+
+- **Run it for the first time** — [First run](/tutorials/first-run/).
+- **Deploy it for a team** — [Deploy with Docker Compose](/how-to/deploy-compose/), [Deploy with Helm](/how-to/deploy-helm/), or [Deploy on Railway](/how-to/deploy-railway/).
+- **Understand the model before trusting it** — [Architecture](/explanation/architecture/) and [Threat model](/explanation/threat-model/).
+
+## For agents
+
+Every page ships as Markdown too, and the whole site is indexed in [`/llms.txt`](/llms.txt) (full text at [`/llms-full.txt`](/llms-full.txt)). The API reference is generated from `openapi.yaml` — see [API reference](/reference/api/).
+
+## Demo warning
+
+The hosted demo at https://agentic-identity-platform-production.up.railway.app runs with dev login enabled (`AIP_DEV_LOGIN=true`) and no Postgres — demo data is ephemeral. It is for looking, not for real work. Never run dev login on a shared or public server; see [Threat model](/explanation/threat-model/).

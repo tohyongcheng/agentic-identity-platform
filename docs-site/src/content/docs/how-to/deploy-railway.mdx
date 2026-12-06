@@ -1,0 +1,49 @@
+---
+title: Deploy on Railway
+description: Put up a public demo so people can test the platform, on Railway's free plan.
+sidebar:
+  order: 3
+---
+
+**Goal:** a public demo URL in about 10 minutes, on Railway's free plan — no credit card.
+
+**You need:** a Railway account (GitHub sign-in is easiest) and the repo on GitHub.
+
+## 1. Create the project from GitHub
+
+New Project → Deploy from GitHub repo → `tohyongcheng/agentic-identity-platform`. Railway detects the `Dockerfile` and `railway.toml`, builds the image, and deploys. The first deploy takes a few minutes (Go build). The service gets a public URL like `https://<service>.up.railway.app` — open `/ui` on it.
+
+## 2. Set the variables
+
+Service → Variables. Required for a demo:
+
+| Variable | Value | Notes |
+|---|---|---|
+| `AIP_MODE` | `server` | Team-server mode. |
+| `AIP_DATA_DIR` | `/app/data` | File-store path; must match the volume mount if one is attached. |
+| `AIP_MASTER_KEY` | 64 hex chars | Generate it, never commit it: `openssl rand -hex 32`. Without it the server starts with an ephemeral dev key and vault data is lost on restart. |
+| `AIP_SESSION_SECRET` | any long random string | Signs UI sessions. |
+| `AIP_DEV_LOGIN` | `true` | **Demo only.** Enables dev login (`admin@acme.example`) so testers can sign in without an IdP. |
+
+Do **not** set `PORT` yourself — Railway sets it, and the server reads it. Do **not** set `AIP_ADDR` unless you want to override the port.
+
+For a non-demo deployment set `AIP_DEV_LOGIN=false` and add the OIDC vars (`AIP_OIDC_ISSUER` / `AIP_OIDC_CLIENT_ID` / `AIP_OIDC_CLIENT_SECRET`, `AIP_OIDC_REDIRECT_URL` to `https://<your-railway-domain>/auth/callback`) and the OAuth provider vars with `AIP_OAUTH_REDIRECT_URL` to `https://<your-railway-domain>/auth/oauth/callback`. See [Set up OIDC and SCIM](/how-to/oidc-scim/) and [Connect OAuth providers](/how-to/connect-oauth/).
+
+## 3. Add Postgres (optional, recommended)
+
+Project canvas → **+ New → Database → PostgreSQL**. Railway injects `DATABASE_URL` into the API service automatically (add it as a reference variable if it does not appear). The server switches to the Postgres store when `DATABASE_URL` is set. Without Postgres the demo uses the in-memory + JSON file store under `AIP_DATA_DIR` — ephemeral unless you attach a volume (Service → Settings → Volumes → Add Volume, mount path `/app/data`). Do **not** add a `VOLUME` instruction to the `Dockerfile` — Railway's builder rejects it.
+
+## 4. Make sure auto-deploy is on
+
+This is the step that bit the project once: auto-deploy was **disabled** in the service settings, so the demo sat on v0.4.0 for days while main moved to v1.5.0. Service → Settings → confirm auto-deploy is enabled for branch `main` ("Auto deploys when pushed to GitHub"). With it on, every push to main redeploys automatically. The live demo at https://agentic-identity-platform-production.up.railway.app was redeployed to 1.5.0 on 6 Dec 2026 once auto-deploy was enabled.
+
+## 5. Verify
+
+```sh
+curl -s https://<service>.up.railway.app/healthz
+# {"mode":"server","status":"ok","version":"1.5.0", ...}
+```
+
+## Free-plan facts
+
+Checked Dec 2026 — verify on [railway.com/pricing](https://railway.com/pricing) before relying on them; they change. Free plan: $0/month, $1 usage credit every month, no card required, does not expire. Limits: 1 project, 3 services, 1 replica, 1 vCPU / 0.5 GB RAM per service, 0.5 GB volume storage, no custom domain. Free services sleep after 5–10 minutes idle; the next request wakes them. If the $1 runs out, services stop until the next billing cycle — a quiet demo fits; a busy one will not.

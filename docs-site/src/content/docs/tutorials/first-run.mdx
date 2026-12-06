@@ -1,0 +1,145 @@
+---
+title: First run
+description: Go from nothing to a working platform in about 10 minutes — start the server, log in, exchange a grant, make a gateway call, and verify the audit chain.
+sidebar:
+  order: 1
+---
+
+You will start the server, log in, exchange a grant for a short-lived token, make a gateway call, watch a high-impact call step up to a human, revoke the grant, and verify the audit chain. Everything here was run against the real v1.5.0 server binary; the exact responses are shown.
+
+## Prerequisites
+
+Docker **or** Go 1.24+, and `curl`. Nothing else.
+
+## Step 1 — start the server
+
+Pick one path:
+
+```sh
+# Published image (multi-arch, cosign-signed, SBOM + SLSA on the Releases page)
+docker run -p 8080:8080 ghcr.io/tohyongcheng/agentic-identity-platform:1.5.0
+
+# Or Docker Compose (Postgres + Jaeger included)
+docker compose up
+
+# Or the laptop binary (no Docker at all)
+git clone https://github.com/tohyongcheng/agentic-identity-platform
+cd agentic-identity-platform
+go build -o /tmp/aip-server ./cmd/server
+AIP_DATA_DIR=/tmp/aip-data AIP_DEV_LOGIN=true \
+  /tmp/aip-server --mode=local --addr=127.0.0.1:8080
+```
+
+Local mode binds localhost only, seeds a personal demo tenant, and is for evaluation. The `AIP_DEV_LOGIN=true` below is demo-only — it lets anyone log in as any seeded user with no password. Never run it on a shared or public server.
+
+## Step 2 — check it is up
+
+```sh
+curl -s http://127.0.0.1:8080/healthz
+```
+
+Expected:
+
+```json
+{"mode":"local","status":"ok","version":"1.5.0", ...}
+```
+
+Open http://127.0.0.1:8080/ui in a browser — click **Dev login** and log in as `admin@acme.example`. That is the seeded demo tenant admin.
+
+## Step 3 — log in and exchange a grant
+
+Save the session cookie, then exchange the seeded demo grant (`grt_demo`, user `usr_user`, agent `agt_demo`, permission `repo:read`, service `api.github.com`) for a 5-minute token:
+
+```sh
+curl -s -c cookies.txt -H 'Content-Type: application/json' \
+  -d '{"email":"admin@acme.example"}' \
+  http://127.0.0.1:8080/auth/dev-login
+
+curl -s -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"grant_id":"grt_demo","audience":"api.github.com","tool":"http.fetch","session_id":"ses_demo"}' \
+  http://127.0.0.1:8080/v1/exchange
+```
+
+Expected:
+
+```json
+{"access_token":"demo_at_api.github.com_…","token_type":"Bearer","expires_in":300,
+ "audience":"api.github.com","provider":"demo","demo":true,
+ "effective_permissions":["repo:read"]}
+```
+
+The token is labelled `demo_at_…` — a demo token, never a real provider token. It expires in 300 seconds. No refresh token is ever returned.
+
+## Step 4 — make a gateway call
+
+The gateway injects the token upstream and redacts it from the response. The agent never holds the token; it only ever sees the placeholder `oa_cred_demo_xxx`.
+
+```sh
+curl -s -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"grant_id":"grt_demo","agent_id":"agt_demo","session_id":"ses_demo",
+       "audience":"api.github.com","method":"GET","url":"https://api.github.com/",
+       "tool":"http.fetch","placeholder":"oa_cred_demo_xxx"}' \
+  http://127.0.0.1:8080/v1/gateway/call
+```
+
+Expected — the 401 is correct. The demo token is not a real GitHub token, so GitHub refuses it; the point is the call went through the gateway, the token was injected, and the response contains no token:
+
+```json
+{"body":"{\r\n  \"message\": \"Bad credentials\",\r\n  \"documentation_url\": \"https://docs.github.com/rest\",\r\n  \"status\": \"401\"\r\n}","demo":true,"status":401}
+```
+
+Two fields are required and easy to forget: `agent_id` and `audience`. Without `audience` the call fails with `exchange_denied: audience_not_granted`.
+
+## Step 5 — see a high-impact call step up
+
+`email.send` is a high-impact tool in the demo policy. It does not execute — it asks a human:
+
+```sh
+curl -s -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"grant_id":"grt_demo","audience":"api.github.com","tool":"email.send","session_id":"ses_demo"}' \
+  http://127.0.0.1:8080/v1/exchange
+```
+
+Expected — HTTP 202, not an error:
+
+```json
+{"approval_id":"apr_…","reason":"high-impact tool requires human approval","step_up_required":true}
+```
+
+Approve it in the UI (**Approvals** tab) or with `POST /v1/approvals/{id}/approve`, then retry the original call with `"approval_id":"apr_…"` — it resumes exactly once. See [Revoke and verify the audit](/how-to/revoke-audit/) and [Approvals](/reference/api/).
+
+## Step 6 — revoke, then verify the audit chain
+
+```sh
+curl -s -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"kind":"grant","id":"grt_demo","reason":"quickstart cleanup"}' \
+  http://127.0.0.1:8080/v1/revoke
+# → {"revoked":1}
+
+curl -s -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"grant_id":"grt_demo","audience":"api.github.com","tool":"http.fetch","session_id":"ses_demo"}' \
+  http://127.0.0.1:8080/v1/exchange
+# → {"error":"exchange_denied","message":"grant_revoked"}
+
+curl -s -b cookies.txt "http://127.0.0.1:8080/v1/audit/verify?tenant_id=tnt_demo"
+# → {"verified":true,"count":…,"head":"…","tenant_id":"tnt_demo"}
+```
+
+## What you just proved
+
+- The broker mints short-lived, audience-bound tokens; refresh tokens never leave it.
+- The gateway injects the token only for an allowed destination and redacts it from responses.
+- High-impact calls need a human.
+- Revocation is immediate, and the audit log is hash-chained and verifiable.
+
+## One gotcha worth knowing early
+
+**Policies are conjunctive.** Every policy that applies to a call must allow it — a second policy can only narrow the first, never widen it. If you add a policy that allows only `api.github.com`, a gateway call to `httpbin.org` will be denied even though the demo policy allows it. This is intended; see [Architecture](/explanation/architecture/).
+
+## Next steps
+
+- [First agent](/tutorials/first-agent/) — grant and policy for an agent, end to end.
+- [First OAuth grant](/tutorials/first-oauth-grant/) — a real GitHub account instead of the demo provider.
+- [Configuration](/reference/configuration/) — every env var, and what to set for production.
+- [API reference](/reference/api/) — all 65 endpoints.
+- [Threat model](/explanation/threat-model/) — what is and is not a security boundary.

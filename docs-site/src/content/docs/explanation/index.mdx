@@ -1,0 +1,16 @@
+---
+title: Explanation
+description: Why the platform is designed the way it is — the reasoning, the tradeoffs, the limits.
+sidebar:
+  order: 1
+  group:
+    label: Explanation
+---
+
+Explanation pages discuss understanding. They do not teach a procedure (that is [Tutorials](/tutorials/first-run/)) and they do not state facts for quick lookup (that is [Reference](/reference/api/)). Read them when you need to decide whether to trust a design choice.
+
+- [Architecture](/explanation/architecture/) — seven layers, one contract per layer, and why each layer is independently adoptable.
+- [Threat model](/explanation/threat-model/) — three trust zones, seven defences in call order, and what is *not* a security boundary.
+- [Delegation model](/explanation/delegation/) — grants, intersection, sub-agent chains, and why the broker verifies the chain itself.
+- [Revocation model](/explanation/revocation/) — cascading revocation, SSF/CAEP signals, and why the shared revocation table exists.
+- [HA and shared state](/explanation/ha/) — what lives in Postgres, why the advisory lock and the lock-first quota reserve exist, and what a replica kill proves.

@@ -1,0 +1,15 @@
+---
+title: Reference
+description: Facts while you work — describe, don't instruct.
+sidebar:
+  order: 1
+  group:
+    label: Reference
+---
+
+Reference pages state facts. They do not teach and they do not argue — for the reasoning, read [Explanation](/explanation/architecture/).
+
+- [API reference](/reference/api/) — every endpoint, generated from `openapi.yaml` (65 paths, OpenAPI 3.1). Regenerate with `python3 docs-site/scripts/generate-api-reference.py`.
+- [Configuration](/reference/configuration/) — every `AIP_*` env var, checked against `cmd/server/main.go`, with a production minimum checklist.
+- [CLI reference](/reference/cli/) — the `aip` command-line client.
+- [Error codes](/reference/errors/) — every error code, status, and what it means.
