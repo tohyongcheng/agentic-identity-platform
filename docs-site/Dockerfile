@@ -36,7 +36,11 @@ RUN npm install -g serve@14 --no-audit --no-fund && \
 
 COPY --from=build /app/dist ./dist
 
-# Single-page-app fallback (-s) so deep links (e.g. /tutorials/first-run/)
-# serve the built page instead of 404ing; clean URLs are preserved.
-# $PORT is expanded by the shell form of CMD. Railway always sets it.
-CMD ["sh", "-c", "serve -s dist -l ${PORT:-8080}"]
+# NO SPA fallback here: this is a multi-page static site (Astro builds
+# dist/<page>/index.html for every clean URL). `serve -s` rewrites EVERY
+# path to the homepage, so /tutorials/first-run/ returned the index page
+# instead of its own content (seen live on Railway, 6 Dec 2026). Plain
+# `serve dist` serves each page's own index.html for its clean URL and
+# 404s genuinely unknown paths. $PORT is expanded by the shell form of CMD.
+# Railway always sets it.
+CMD ["sh", "-c", "serve dist -l ${PORT:-8080}"]
