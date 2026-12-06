@@ -12,7 +12,6 @@ security control.
 Based on the architecture spec ([v1.3, 37 pages](spec/)): seven
 layers, one contract per layer, pluggable sandbox runtimes.
 
-<<<<<<< HEAD
 ## What it is
 
 Agents need credentials to do useful work, and giving them
