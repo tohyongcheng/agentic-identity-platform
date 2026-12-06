@@ -159,7 +159,7 @@ See [Approvals](approvals.md).
 | `GET /v1/tenants`, `POST /v1/tenants` | List / create tenant (Tenant Admin / SecOps). Create accepts `max_delegation_depth` (default 3, clamped 1–10). |
 | `PUT /v1/tenants/{id}` | Update a tenant. |
 | `GET /v1/teams`, `POST /v1/teams` | List / create team. |
-| `GET /v1/agents` | **List only.** There is no `POST /v1/agents` in v1.4.0 — agents are seeded by the server (demo: `agt_demo`) or registered through the store. |
+| `GET /v1/agents`, `POST /v1/agents` | List / create agent in your tenant. Create: `name` (required, unique per tenant), `description`, `team_id`, `owner_user_id` (defaults to the caller), `spiffe_id` (validated when present), `attest_endpoint` (http(s) URL). Roles: Tenant Admin, SecOps, Team Admin, Agent Owner (for themselves only); other roles 403. A supplied team or owner must belong to your tenant; duplicate name → 409. Creation is audited as `agent_created`. |
 | `GET /v1/grants`, `POST /v1/grants` | List (users see only their own) / create grant. Create: `agent_id` (required), `permission_set`, `permissions`, `services`, `expires_in_days` (default 90). |
 | `GET /v1/connections`, `POST /v1/connections` | List (refresh tokens never exposed) / connect account. Create stores the refresh token encrypted; it is never returned. |
 | `GET /v1/policies`, `POST /v1/policies` | List / create policy. Policies are conjunctive: every applicable policy must allow a call. |

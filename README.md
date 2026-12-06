@@ -247,7 +247,7 @@ See [Enterprise readiness](docs/enterprise-readiness.md) and
 | Full Cedar engine | Not on main — the unmerged `v1.5-k8s-cedar` branch has it; main's `AIP_PDP=cedar` is the Cedar-compatible subset. |
 | Live SPIRE agent test | Client tested against stubs only; JWT-SVIDs not wired. |
 | Live cloud-adapter API calls | Adapters written, not live-tested (no credentials); Docker adapter is live. |
-| `POST /v1/agents` | No REST agent-creation endpoint yet — agents are seeded or registered through the store. |
+| `POST /v1/agents` | Implemented — create an agent in your tenant (name unique per tenant; Tenant Admin / SecOps / Team Admin / Agent Owner for self). |
 | Helm `DATABASE_URL` wiring | The chart's values comment claims it is injected, but the Deployment template on main does not set `DATABASE_URL` — set it via `env` / an existing Secret yourself. (Fixed on the unmerged `v1.5-k8s-cedar` branch.) |
 | Docker Compose up in the dev VM | `docker compose config` validates; `docker compose up` cannot run there (runc `setns` denied) — see `docs/deployment.md`. |
 

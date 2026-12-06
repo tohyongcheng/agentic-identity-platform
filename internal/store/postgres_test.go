@@ -64,8 +64,11 @@ func runStoreConformance(t *testing.T, s Store) {
 		t.Fatal("empty subject must not match")
 	}
 
-	if err := s.PutAgent(&Agent{ID: "agt", TenantID: "tnt-a", Name: "reviewer", SPIFFEID: "spiffe://a.example/agents/r", Capabilities: []string{"repo:read"}, CreatedAt: now}); err != nil {
+	if err := s.PutAgent(&Agent{ID: "agt", TenantID: "tnt-a", Name: "reviewer", Description: "Reviews code", SPIFFEID: "spiffe://a.example/agents/r", Capabilities: []string{"repo:read"}, CreatedAt: now}); err != nil {
 		t.Fatal(err)
+	}
+	if a, ok := s.Agent("agt"); !ok || a.Description != "Reviews code" {
+		t.Fatalf("agent description must round-trip, got %+v ok=%v", a, ok)
 	}
 	if err := s.PutGrant(&Grant{ID: "grt", TenantID: "tnt-a", UserID: "u1", AgentID: "agt", PermissionSet: "Read", Permissions: []string{"repo:read"}, Services: []string{"api.github.com"}, ExpiresAt: now.Add(time.Hour), CreatedAt: now}); err != nil {
 		t.Fatal(err)

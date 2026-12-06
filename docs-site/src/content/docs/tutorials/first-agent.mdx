@@ -11,7 +11,7 @@ You will: look at the seeded demo agent, create a grant for it, create a policy,
 
 ## 1. Look at the seeded demo agent
 
-Agents have **no REST create endpoint in v1.5.0** — they are seeded by the server (or registered through the store by an operator). The demo tenant ships one agent:
+Agents can be registered through the API with `POST /v1/agents` — name (required, unique per tenant), description, `team_id`, `owner_user_id` (defaults to you), `spiffe_id` (validated when present), and `attest_endpoint`. Tenant Admin, SecOps, Team Admin, and Agent Owners (for themselves) may create one. The demo tenant ships one agent:
 
 ```sh
 curl -s -b cookies.txt http://127.0.0.1:8080/v1/agents
@@ -24,7 +24,24 @@ curl -s -b cookies.txt http://127.0.0.1:8080/v1/agents
  "attest_endpoint":"","created_at":"…"}],"next_cursor":""}
 ```
 
-Use `agt_demo` for this tutorial. A `POST /v1/agents` endpoint is a known gap.
+Use `agt_demo` for this tutorial, or register your own first:
+
+```sh
+curl -s -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"name":"my-agent","description":"My first agent",
+       "spiffe_id":"spiffe://acme.example/agents/my-agent"}' \
+  http://127.0.0.1:8080/v1/agents
+```
+
+```json
+{"id":"agt_…","tenant_id":"tnt_demo","team_id":"team_demo",
+ "name":"my-agent","description":"My first agent",
+ "spiffe_id":"spiffe://acme.example/agents/my-agent",
+ "owner_user_id":"usr_admin","capabilities":null,"suspended":false,
+ "attest_endpoint":"","created_at":"…"}
+```
+
+A duplicate name in your tenant returns 409, and a role other than Tenant Admin, SecOps, Team Admin, or Agent Owner (for themselves) returns 403.
 
 ## 2. Create a grant
 

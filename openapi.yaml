@@ -249,6 +249,7 @@ paths:
     post: {summary: Create team, responses: {"201": {description: created}}}
   /v1/agents:
     get: {summary: List agents, responses: {"200": {description: ok}}}
+    post: {summary: "Create agent (Tenant Admin / SecOps / Team Admin / Agent Owner for self) — name (required, unique per tenant), description, team_id, owner_user_id (defaults to caller), spiffe_id (validated when present), attest_endpoint (http(s) URL). Cross-tenant team/owner refused; duplicate name → 409. Audited as agent_created.", responses: {"201": {description: created}, "400": {description: bad request}, "403": {description: forbidden}, "409": {description: agent_exists}}}
   /v1/grants:
     get: {summary: List grants (users see only their own), responses: {"200": {description: ok}}}
     post: {summary: Create grant, responses: {"201": {description: created}}}
