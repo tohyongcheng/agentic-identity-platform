@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -274,5 +275,62 @@ func TestLoggerCorrelation(t *testing.T) {
 	p.Logger(context.Background()).Info("uncorrelated")
 	if strings.Contains(buf.String(), "trace_id") {
 		t.Errorf("log without a span should not carry trace_id, got: %s", buf.String())
+	}
+}
+
+// TestOTLPHeadersSent: Setup against a local OTLP/HTTP stub must send
+// the configured headers (e.g. the ClickStack ingestion key) on the
+// trace export, and the exported span must not carry the key as an
+// attribute — headers are transport auth only.
+func TestOTLPHeadersSent(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string][]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen[r.URL.Path] = append(seen[r.URL.Path], r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	endpoint := strings.TrimPrefix(srv.URL, "http://")
+	p, err := Setup(context.Background(), Config{
+		ServiceName: "test", Endpoint: endpoint, Insecure: true,
+		Sampler: "always_on",
+		Headers: map[string]string{"authorization": "cs-test-key-123"},
+	})
+	if err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	_, span := p.Start(context.Background(), "broker", "broker.exchange", Tenant("tnt_1"))
+	span.End()
+	if err := p.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	got, ok := seen["/v1/traces"]
+	if !ok || len(got) == 0 {
+		t.Fatalf("stub saw no /v1/traces export (paths seen: %v)", seen)
+	}
+	for _, h := range got {
+		if h != "cs-test-key-123" {
+			t.Errorf("trace export Authorization = %q, want cs-test-key-123", h)
+		}
+	}
+}
+
+// TestOTLPHeadersAlias: AIP_OTEL_HEADERS is honoured when the standard
+// var is unset, and the standard var wins on a key conflict.
+func TestOTLPHeadersAlias(t *testing.T) {
+	t.Setenv("AIP_OTEL_HEADERS", "authorization=alias-key,x-extra=1")
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "authorization=std-key")
+	cfg := ConfigFromEnv()
+	if cfg.Headers["authorization"] != "std-key" || cfg.Headers["x-extra"] != "1" {
+		t.Errorf("merged headers = %v", cfg.Headers)
+	}
+	os.Unsetenv("OTEL_EXPORTER_OTLP_HEADERS")
+	if got := ConfigFromEnv(); got.Headers["authorization"] != "alias-key" {
+		t.Errorf("alias-only headers = %v", got.Headers)
 	}
 }

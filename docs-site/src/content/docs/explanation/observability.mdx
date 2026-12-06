@@ -1,0 +1,30 @@
+---
+title: Observability
+description: Why the platform exports OpenTelemetry, why ClickStack is the local backend, and what the redaction rule protects.
+---
+
+# Observability
+
+The platform is instrumented with OpenTelemetry: every HTTP request, broker exchange, gateway call, OAuth callback, SCIM operation and audit sync produces spans and metrics, and structured logs carry the same `trace_id` / `span_id`. One trace follows a request from the API through the broker to the upstream call — that is the point. Without it, a denied exchange or a slow gateway call is a log line with no context; with it, you can see which policy, grant and destination were involved, and how long each step took.
+
+## Why ClickStack, locally
+
+The local backend is ClickStack: ClickHouse storage, an OTel Collector, and the HyperDX UI in a single all-in-one image. It was chosen over a traces-only backend because the platform already emits three kinds of telemetry — traces, metrics (`aip.*` counters and histograms) and structured logs — and ClickStack stores all three in one place, in one queryable store (ClickHouse). One backend to run, one UI to look at, one retention story.
+
+Tradeoffs, honestly stated:
+
+- ClickStack is heavier than a traces-only collector: the all-in-one image runs ClickHouse, MongoDB (for accounts) and the UI alongside the collector, so it wants ~2 GB of memory where a minimal collector wants a few hundred MB.
+- Ingestion is gated: the collector's OTLP receivers only start once a team/account exists, and every export needs a team API key as an `authorization` header. That is two manual steps a traces-only backend does not have — creating the first account, then minting the key.
+- There is no retention UI in the all-in-one image; retention is a ClickHouse TTL you set yourself.
+
+## The redaction rule
+
+Telemetry must never contain a secret. Span attributes, metric labels and log fields carry only IDs and names — tenant, team, agent, session, grant, audience host, provider name, tool, decision. `observability.Attr()` drops any denylisted key (`token`, `access_token`, `secret`, `authorization`, `api_key`, …), so a caller mistake degrades to a missing attribute, never a leak.
+
+The ClickStack ingestion key is the one deliberate exception to "no secrets in telemetry" — and it is not in telemetry at all. It travels as an OTLP transport header (`authorization`), is never a span attribute, and is never logged. `TestOTLPHeadersSent` asserts the header arrives at the collector; the redaction tests assert no secret value appears in spans.
+
+## How to run it
+
+See [Observability](/reference/configuration/) for the env-var table and the [observability doc in the repo](https://github.com/tohyongcheng/agentic-identity-platform/blob/main/docs/observability.md) for the full guide: starting ClickStack, minting the team API key, where traces/metrics/logs appear in the HyperDX UI, and querying ClickHouse directly.
+
+The short version: `docker compose up` starts ClickStack (UI on http://localhost:8081), you create the first account and mint a team API key, then restart the api with `OTEL_EXPORTER_OTLP_HEADERS="authorization=<key>"`. With no endpoint set, OTEL stays disabled (no-op) — the server runs with zero telemetry overhead.

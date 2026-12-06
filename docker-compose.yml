@@ -43,9 +43,17 @@ x-aip-common: &aip-common
     # AIP_RATE_LIMIT_STORE=redis (AIP_REDIS_ADDR defaults to redis:6379).
     AIP_RATE_LIMIT_STORE: ${AIP_RATE_LIMIT_STORE:-}
     AIP_REDIS_ADDR: ${AIP_REDIS_ADDR:-redis:6379}
-    # Observability (OTEL): set OTEL_EXPORTER_OTLP_ENDPOINT to export
-    # traces/metrics to the Jaeger service below.
-    OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-jaeger:4318}
+    # Observability (OTEL, ClickStack local): set
+    # OTEL_EXPORTER_OTLP_ENDPOINT to export traces/metrics to the
+    # ClickStack collector below. ClickStack ingestion needs an API
+    # key — mint one in the HyperDX UI (first account/team) and set
+    # OTEL_EXPORTER_OTLP_HEADERS="authorization=<key>" (or
+    # AIP_OTEL_HEADERS, same format). With no endpoint set, OTEL
+    # stays disabled (no-op) as today; with no key, the collector
+    # refuses ingestion. See docs/observability.md.
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-clickstack:4318}
+    OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+    AIP_OTEL_HEADERS: ${AIP_OTEL_HEADERS:-}
     OTEL_EXPORTER_OTLP_INSECURE: ${OTEL_EXPORTER_OTLP_INSECURE:-true}
     OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_always_on}
     NORTHFLANK_API_URL: ${NORTHFLANK_API_URL:-}
@@ -55,6 +63,8 @@ x-aip-common: &aip-common
   depends_on:
     postgres:
       condition: service_healthy
+    clickstack:
+      condition: service_started
   restart: unless-stopped
   deploy:
     resources:
@@ -150,22 +160,49 @@ services:
       timeout: 3s
       retries: 10
 
-  # Jaeger all-in-one (OTEL): OTLP/HTTP on 4318, UI on 16686.
-  # Traces appear at http://localhost:16686 (service
-  # agentic-identity-platform). See docs/observability.md.
-  jaeger:
-    image: jaegertracing/all-in-one:latest
+  # ClickStack all-in-one (OTEL, local observability backend):
+  # ClickHouse storage + OTel Collector + HyperDX UI (+ MongoDB for
+  # accounts), in one image. OTLP/gRPC 4317, OTLP/HTTP 4318,
+  # HyperDX UI on 8080 (mapped to 8081 on the host because the api
+  # already uses 8080), ClickHouse HTTP on 8123.
+  # First run: open http://localhost:8081, create the first
+  # account/team, then mint a team API key and set it as
+  # OTEL_EXPORTER_OTLP_HEADERS="authorization=<key>" — the
+  # collector only starts its OTLP receivers once a team exists,
+  # and ingestion is refused without the key.
+  # See docs/observability.md.
+  clickstack:
+    image: docker.io/clickhouse/clickstack-all-in-one:2.42.0
     ports:
-      - "16686:16686"
+      - "${CLICKSTACK_HOST_PORT:-8081}:8080"
+      - "4317:4317"
       - "4318:4318"
+      - "8123:8123"
+    volumes:
+      - clickstack-data:/data/db
+      - clickstack-ch:/var/lib/clickhouse
+      - clickstack-logs:/var/log/clickhouse-server
     restart: unless-stopped
     deploy:
       resources:
         limits:
+          cpus: "2.0"
+          memory: 2G
+        reservations:
           cpus: "0.5"
           memory: 512M
+    healthcheck:
+      # Bash /dev/tcp check — the image has no guaranteed curl/wget.
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/8080'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
 
 volumes:
   aip-data:
   pg-data:
   redis-data:
+  clickstack-data:
+  clickstack-ch:
+  clickstack-logs:
