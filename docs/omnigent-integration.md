@@ -507,8 +507,13 @@ the demo is recorded live — never simulated.
   (route table, `Exchange`/`Mint`/`Revoke`/`GatewayCall`,
   `sandboxCreate`, `gatewayAuthStrict`), `internal/broker/broker.go`
   (`ExchangeRequest`), `internal/gateway/gateway.go`
-- `~/workspace/agentic-identity-platform/spec/` — the v1.3
-  architecture spec PDF was **not** re-read for this doc; the
-  code-accurate `docs/architecture.md` summary and the adapter/broker
-  code were used instead. (The spec file lives in the original project
-  workspace, not in this repo checkout.)
+- Spec v1.3 PDF
+  (`workspace/goals/omnigent-localhost-browsing-for-northflank-sandbox/files/agentic-identity-security-architecture/agentic-identity-security-architecture-v1.3.pdf`)
+  — the Omnigent/Northflank sections were text-searched after the
+  first draft: §4A (Northflank egress as transport, thin PEP in the
+  VPC, broker as credential source), §11 ("The Omnigent pattern" —
+  broker as a `credential_proxy` source via Unix socket locally or an
+  mTLS service in BYOC), and the deployment table (Northflank BYOC:
+  cluster egress rules + gateway service in the cluster). This design
+  agrees with the spec on all three points; the spec was not re-read
+  in full.
