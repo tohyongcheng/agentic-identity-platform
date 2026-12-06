@@ -28,6 +28,14 @@ Static build — deploy `dist/` anywhere static files are served. With Cloudflar
 npm run deploy     # wrangler deploy (predeploy runs astro check + build)
 ```
 
+On Railway, the site runs as a second service (`agentic-identity-docs`)
+in the same project as the api — a tiny container serving `dist/`
+(`docs-site/Dockerfile`, `docs-site/railway.toml`). Full steps:
+[`docs/deployment-docs-railway.md`](../docs/deployment-docs-railway.md).
+Expected URL pattern:
+`https://agentic-identity-docs-production.up.railway.app` (Railway
+assigns the exact subdomain when the domain is generated).
+
 The canonical origin is set in `astro.config.ts` (`site`). Update it when the docs domain moves — it drives canonical URLs, OG images, robots.txt, sitemap, and the links in `/llms.txt`.
 
 ## Content
