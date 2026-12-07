@@ -262,6 +262,23 @@ check "user-create-team-403" "[ $CODE = 403 ]"
 CODE=$(http_post "$BASE/auth/dev-login" '{"email":"admin@acme.example"}' "$B")
 check "dev-login-admin-again-200" "[ $CODE = 200 ]"
 
+# 1b. Register an agent via POST /v1/agents (was a documented gap:
+# agents could only be seeded or registered through the store).
+CODE=$(http_post "$BASE/v1/agents" '{"name":"verify-agent","description":"pstack verify agent","spiffe_id":"spiffe://acme.example/agents/verify-agent"}' "$B")
+save_evidence "create-agent" "$B"
+AGENT_ID=$(jq -r '.id // empty' "$B")
+check "create-agent-201" "[ $CODE = 201 ] && [ -n \"$AGENT_ID\" ]"
+check "create-agent-fields" "jq -e '.name == \"verify-agent\" and .tenant_id == \"tnt_demo\" and .spiffe_id == \"spiffe://acme.example/agents/verify-agent\"' $B >/dev/null"
+CODE=$(http_post "$BASE/v1/agents" '{"name":"verify-agent"}' "$B")
+check "create-agent-duplicate-409" "[ $CODE = 409 ]"
+CODE=$(http_post "$BASE/v1/agents" '{"name":"bad-spiffe","spiffe_id":"not-a-spiffe-id"}' "$B")
+check "create-agent-bad-spiffe-400" "[ $CODE = 400 ]"
+CODE=$(http_post "$BASE/auth/dev-login" '{"email":"user@acme.example"}' "$B")
+CODE=$(http_post "$BASE/v1/agents" '{"name":"user-agent"}' "$B")
+check "create-agent-user-403" "[ $CODE = 403 ]"
+CODE=$(http_post "$BASE/auth/dev-login" '{"email":"admin@acme.example"}' "$B")
+check "dev-login-admin-third-200" "[ $CODE = 200 ]"
+
 # 2. Policy creation still works (admin). Note: the PDP is
 # conjunctive across ALL tenant policies — the seeded demo policy
 # only allows api.github.com / httpbin.org, so a policy added

@@ -211,11 +211,12 @@ CREATE TABLE IF NOT EXISTS users (
 ALTER TABLE users ADD COLUMN IF NOT EXISTS deprovisioned BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE TABLE IF NOT EXISTS agents (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id), team_id TEXT,
-  name TEXT NOT NULL, spiffe_id TEXT NOT NULL, owner_user_id TEXT,
+  name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', spiffe_id TEXT NOT NULL, owner_user_id TEXT,
   capabilities JSONB NOT NULL DEFAULT '[]', suspended BOOLEAN NOT NULL DEFAULT FALSE,
   attest_endpoint TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL
 );
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS description TEXT NOT NULL DEFAULT '';
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS attest_endpoint TEXT NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS grants (
   id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenants(id),
@@ -645,20 +646,20 @@ func (s *PostgresStore) PutAgent(a *Agent) error {
 		return errNil("agent")
 	}
 	return s.q.Exec(s.ctx(),
-		`INSERT INTO agents (id, tenant_id, team_id, name, spiffe_id, owner_user_id, capabilities, suspended, attest_endpoint, created_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, team_id=EXCLUDED.team_id, name=EXCLUDED.name, spiffe_id=EXCLUDED.spiffe_id, owner_user_id=EXCLUDED.owner_user_id, capabilities=EXCLUDED.capabilities, suspended=EXCLUDED.suspended, attest_endpoint=EXCLUDED.attest_endpoint, created_at=EXCLUDED.created_at`,
-		a.ID, a.TenantID, a.TeamID, a.Name, a.SPIFFEID, a.OwnerUserID, jsonArg(a.Capabilities), a.Suspended, a.AttestEndpoint, a.CreatedAt)
+		`INSERT INTO agents (id, tenant_id, team_id, name, description, spiffe_id, owner_user_id, capabilities, suspended, attest_endpoint, created_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		 ON CONFLICT (id) DO UPDATE SET tenant_id=EXCLUDED.tenant_id, team_id=EXCLUDED.team_id, name=EXCLUDED.name, description=EXCLUDED.description, spiffe_id=EXCLUDED.spiffe_id, owner_user_id=EXCLUDED.owner_user_id, capabilities=EXCLUDED.capabilities, suspended=EXCLUDED.suspended, attest_endpoint=EXCLUDED.attest_endpoint, created_at=EXCLUDED.created_at`,
+		a.ID, a.TenantID, a.TeamID, a.Name, a.Description, a.SPIFFEID, a.OwnerUserID, jsonArg(a.Capabilities), a.Suspended, a.AttestEndpoint, a.CreatedAt)
 }
 
 func agentFromRow(row map[string]any) *Agent {
 	return &Agent{ID: strVal(row, "id"), TenantID: strVal(row, "tenant_id"), TeamID: strVal(row, "team_id"),
-		Name: strVal(row, "name"), SPIFFEID: strVal(row, "spiffe_id"), OwnerUserID: strVal(row, "owner_user_id"),
+		Name: strVal(row, "name"), Description: strVal(row, "description"), SPIFFEID: strVal(row, "spiffe_id"), OwnerUserID: strVal(row, "owner_user_id"),
 		Capabilities: strSliceVal(row, "capabilities"), Suspended: boolVal(row, "suspended"), AttestEndpoint: strVal(row, "attest_endpoint"), CreatedAt: timeVal(row, "created_at")}
 }
 
 func (s *PostgresStore) Agent(id string) (*Agent, bool) {
-	row, err := s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, name, spiffe_id, owner_user_id, capabilities, suspended, attest_endpoint, created_at FROM agents WHERE id=$1`, id)
+	row, err := s.q.QueryRow(s.ctx(), `SELECT id, tenant_id, team_id, name, description, spiffe_id, owner_user_id, capabilities, suspended, attest_endpoint, created_at FROM agents WHERE id=$1`, id)
 	if err != nil {
 		return nil, false
 	}
@@ -669,9 +670,9 @@ func (s *PostgresStore) ListAgents(tenantID string) []*Agent {
 	var rows []map[string]any
 	var err error
 	if tenantID == "" {
-		rows, err = s.q.Query(s.ctx(), `SELECT id, tenant_id, team_id, name, spiffe_id, owner_user_id, capabilities, suspended, attest_endpoint, created_at FROM agents ORDER BY id`)
+		rows, err = s.q.Query(s.ctx(), `SELECT id, tenant_id, team_id, name, description, spiffe_id, owner_user_id, capabilities, suspended, attest_endpoint, created_at FROM agents ORDER BY id`)
 	} else {
-		rows, err = s.q.Query(s.ctx(), `SELECT id, tenant_id, team_id, name, spiffe_id, owner_user_id, capabilities, suspended, attest_endpoint, created_at FROM agents WHERE tenant_id=$1 ORDER BY id`, tenantID)
+		rows, err = s.q.Query(s.ctx(), `SELECT id, tenant_id, team_id, name, description, spiffe_id, owner_user_id, capabilities, suspended, attest_endpoint, created_at FROM agents WHERE tenant_id=$1 ORDER BY id`, tenantID)
 	}
 	if err != nil {
 		return nil

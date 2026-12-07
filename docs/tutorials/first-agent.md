@@ -25,8 +25,9 @@ curl -s -b cookies.txt http://127.0.0.1:8080/v1/agents
  "attest_endpoint":"","created_at":"…"}],"next_cursor":""}
 ```
 
-Use `agt_demo` for this tutorial. (A `POST /v1/agents` endpoint is a
-known gap — see [Roadmap](../roadmap.md).)
+Use `agt_demo` for this tutorial, or register your own with `POST /v1/agents`
+(`name` required, unique per tenant; optional `description`, `team_id`,
+`owner_user_id`, `spiffe_id`, `attest_endpoint`).
 
 ## 2. Create a grant
 

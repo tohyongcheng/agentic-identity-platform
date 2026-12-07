@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -841,6 +842,88 @@ func (s *Server) createTeam(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, t)
 }
 
+// createAgent registers a new agent in the caller's tenant.
+// Tenant Admin, SecOps, Team Admin, and Agent Owners (for themselves)
+// may create; other roles get 403. The agent is created in the
+// caller's tenant only — there is no cross-tenant creation: a supplied
+// team or owner must belong to the caller's tenant. Name is unique
+// per tenant (duplicate → 409). The response is the agent record;
+// agents hold no secret material, so nothing is ever redacted from it.
+func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
+	u := s.requireRole(w, r, store.RoleTenantAdmin, store.RoleSecOps, store.RoleTeamAdmin, store.RoleAgentOwner)
+	if u == nil {
+		return
+	}
+	var body struct {
+		Name           string `json:"name"`
+		Description    string `json:"description"`
+		TeamID         string `json:"team_id"`
+		OwnerUserID    string `json:"owner_user_id"`
+		SPIFFEID       string `json:"spiffe_id"`
+		AttestEndpoint string `json:"attest_endpoint"`
+	}
+	if err := s.decode(r, &body); err != nil || strings.TrimSpace(body.Name) == "" {
+		writeErr(w, 400, "bad_request", "name required")
+		return
+	}
+	if body.SPIFFEID != "" {
+		if err := attest.ValidateSPIFFEID(body.SPIFFEID); err != nil {
+			writeErr(w, 400, "bad_request", err.Error())
+			return
+		}
+	}
+	if body.AttestEndpoint != "" {
+		ep, err := url.Parse(body.AttestEndpoint)
+		if err != nil || (ep.Scheme != "http" && ep.Scheme != "https") || ep.Host == "" {
+			writeErr(w, 400, "bad_request", "attest_endpoint must be an http(s) URL")
+			return
+		}
+	}
+	ownerID := body.OwnerUserID
+	if ownerID == "" {
+		ownerID = u.ID
+	}
+	// An Agent Owner may only create an agent for themselves; admins
+	// may name any user in the tenant as owner.
+	if u.Role == store.RoleAgentOwner && ownerID != u.ID {
+		writeErr(w, 403, "forbidden", "agent owners may only create agents for themselves")
+		return
+	}
+	if ownerID != u.ID {
+		owner, ok := s.DB.User(ownerID)
+		if !ok || owner.TenantID != u.TenantID {
+			writeErr(w, 400, "bad_request", "owner_user_id must be a user in your tenant")
+			return
+		}
+	}
+	teamID := body.TeamID
+	if teamID == "" {
+		teamID = u.TeamID
+	} else {
+		team, ok := s.DB.Team(teamID)
+		if !ok || team.TenantID != u.TenantID {
+			writeErr(w, 400, "bad_request", "team_id must be a team in your tenant")
+			return
+		}
+	}
+	for _, a := range s.DB.ListAgents(u.TenantID) {
+		if a.Name == body.Name {
+			writeErr(w, 409, "agent_exists", "an agent with this name already exists in your tenant")
+			return
+		}
+	}
+	a := &store.Agent{ID: NewID("agt"), TenantID: u.TenantID, TeamID: teamID,
+		Name: strings.TrimSpace(body.Name), Description: body.Description,
+		SPIFFEID: body.SPIFFEID, OwnerUserID: ownerID,
+		AttestEndpoint: body.AttestEndpoint, CreatedAt: time.Now()}
+	if err := s.DB.PutAgent(a); err != nil {
+		writeErr(w, 500, "store_failed", err.Error())
+		return
+	}
+	s.audit(u, u.TenantID, "agent_created", "allow", "agent="+a.ID+" name="+a.Name)
+	writeJSON(w, 201, a)
+}
+
 func (s *Server) createPolicy(w http.ResponseWriter, r *http.Request) {
 	u := s.requireRole(w, r, store.RoleTenantAdmin, store.RoleSecOps, store.RoleTeamAdmin)
 	if u == nil {
@@ -1103,7 +1186,13 @@ func (s *Server) Routes(mux *http.ServeMux) {
 			s.listGeneric(w, r, "teams")
 		}
 	})
-	mux.HandleFunc("/v1/agents", func(w http.ResponseWriter, r *http.Request) { s.listGeneric(w, r, "agents") })
+	mux.HandleFunc("/v1/agents", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			s.createAgent(w, r)
+		} else {
+			s.listGeneric(w, r, "agents")
+		}
+	})
 	mux.HandleFunc("/v1/policies", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			s.createPolicy(w, r)

@@ -67,6 +67,7 @@ type Agent struct {
 	TenantID     string   `json:"tenant_id"`
 	TeamID       string   `json:"team_id"`
 	Name         string   `json:"name"`
+	Description  string   `json:"description,omitempty"`
 	SPIFFEID     string   `json:"spiffe_id"`
 	OwnerUserID  string   `json:"owner_user_id"`
 	Capabilities []string `json:"capabilities"`

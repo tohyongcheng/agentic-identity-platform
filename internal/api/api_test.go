@@ -35,6 +35,7 @@ func testServer(t *testing.T) (*Server, *store.DB) {
 	db.Tenants["tnt"] = &store.Tenant{ID: "tnt", Name: "Acme"}
 	db.Tenants["tnt2"] = &store.Tenant{ID: "tnt2", Name: "Other"}
 	db.Teams["team"] = &store.Team{ID: "team", TenantID: "tnt", Name: "Platform"}
+	db.Teams["team2"] = &store.Team{ID: "team2", TenantID: "tnt2", Name: "Other Team"}
 	mkUser("usr-admin", "tnt", "admin@acme.example", store.RoleTenantAdmin)
 	mkUser("usr-secops", "tnt", "secops@acme.example", store.RoleSecOps)
 	mkUser("usr-teamadmin", "tnt", "teamadmin@acme.example", store.RoleTeamAdmin)
