@@ -79,6 +79,30 @@ func TestEvaluateDenyBeatsStepUp(t *testing.T) {
 	}
 }
 
+func TestEvaluateCrossPolicyOrderIndependent(t *testing.T) {
+	// Conjunctive evaluation must not depend on policy list order:
+	// the demo policy steps email.send up, the harness policy's
+	// allow-list (http.fetch only) denies it. Either order must
+	// deny. (The pstack harness saw both outcomes for the same
+	// call across runs before this fix.)
+	demo := &store.Policy{ID: "demo", TenantID: "tnt", Name: "demo-policy",
+		AllowedTools: []string{"http.fetch"}, AllowedHosts: []string{"api.github.com", "httpbin.org"},
+		HighImpactTools: []string{"email.send"}, MaxCallsPerSession: 100, Enabled: true}
+	harness := &store.Policy{ID: "harness", TenantID: "tnt", Name: "verify-local",
+		AllowedTools: []string{"http.fetch"}, AllowedHosts: []string{"127.0.0.1", "httpbin.org", "api.github.com"},
+		MaxCallsPerSession: 100, Enabled: true}
+	req := Request{AgentID: "a", TenantID: "tnt", Tool: "email.send", Destination: "httpbin.org"}
+	for _, order := range [][]*store.Policy{{demo, harness}, {harness, demo}} {
+		if r := Evaluate(order, req); r.Decision != Deny {
+			t.Fatalf("cross-policy email.send must deny in either order, got %v", r)
+		}
+	}
+	// And a single demo policy on its own still steps the tool up.
+	if r := Evaluate([]*store.Policy{demo}, req); r.Decision != StepUp {
+		t.Fatalf("demo policy alone must step email.send up, got %v", r)
+	}
+}
+
 func TestEvaluateReasonIsNonEmpty(t *testing.T) {
 	for _, req := range []Request{
 		{AgentID: "a", TenantID: "tnt", Tool: "http.fetch", Destination: "api.github.com"},
