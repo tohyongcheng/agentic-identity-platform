@@ -154,7 +154,23 @@ func Evaluate(policies []*store.Policy, req Request) Result {
 	if name, exceeded := CheckQuota(applicable, req.TenantID, req.TeamID, req.CallsToday, req.TenantCallsToday); exceeded {
 		return Result{Deny, "daily call quota exhausted for policy " + name}
 	}
+	// Per-policy decision first, then combine across policies with a
+	// fixed precedence: Deny > StepUp > Allow. Within one policy the
+	// order is denied-tools / session budget, then high-impact
+	// step-up, then allow-list / host checks — so a tool the policy
+	// lists as high-impact steps up even though it is not in that
+	// policy's allow-list (the demo policy relies on this: its
+	// allow-list is only http.fetch, yet email.send must step up).
+	// Across policies, a deny in any policy beats a step-up in
+	// another, so the outcome no longer depends on which policy
+	// ListPolicies returns first. Previously the single loop
+	// returned on the first policy's decision, so whether a call
+	// stepped up or was denied depended on list order — the pstack
+	// harness saw both outcomes for the same email.send call
+	// across runs.
+	stepUp := false
 	for _, p := range applicable {
+		policyStepUp := false
 		for _, d := range p.DeniedTools {
 			if d == req.Tool {
 				return Result{Deny, "tool denied by policy " + p.Name}
@@ -165,7 +181,7 @@ func Evaluate(policies []*store.Policy, req Request) Result {
 		}
 		for _, h := range p.HighImpactTools {
 			if h == req.Tool {
-				return Result{StepUp, "high-impact tool requires human approval"}
+				policyStepUp = true
 			}
 		}
 		if len(p.AllowedTools) > 0 {
@@ -175,7 +191,11 @@ func Evaluate(policies []*store.Policy, req Request) Result {
 					ok = true
 				}
 			}
-			if !ok {
+			// A tool this policy lists as high-impact steps up even
+			// though it is not in this policy's allow-list; a tool
+			// another policy steps up does not excuse this policy's
+			// allow-list deny.
+			if !ok && !policyStepUp {
 				return Result{Deny, "tool not in policy allow-list"}
 			}
 		}
@@ -190,6 +210,12 @@ func Evaluate(policies []*store.Policy, req Request) Result {
 				return Result{Deny, "destination not in policy allow-list"}
 			}
 		}
+		if policyStepUp {
+			stepUp = true
+		}
+	}
+	if stepUp {
+		return Result{StepUp, "high-impact tool requires human approval"}
 	}
 	return Result{Allow, "allowed by policy"}
 }
